@@ -1,0 +1,29 @@
+# ===========================================
+# 数据库配置模板
+# 复制此文件为 db.properties 即可使用（默认 H2 内嵌，无需密码）
+# ===========================================
+
+# JDBC 驱动类（H2 内嵌数据库）
+db.driver=org.h2.Driver
+
+# 数据库连接 URL（H2 内嵌，数据存用户主目录 ~/exam-system/data/exam.mv.db）
+db.url=jdbc:h2:file:~/exam-system/data/exam;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1;NON_KEYWORDS=USER
+
+# H2 默认账号（内嵌模式无需密码）
+db.username=sa
+db.password=
+
+# ===========================================
+# Druid 连接池配置
+# ===========================================
+druid.initialSize=5
+druid.minIdle=5
+druid.maxActive=20
+druid.maxWait=60000
+druid.timeBetweenEvictionRunsMillis=60000
+druid.minEvictableIdleTimeMillis=300000
+druid.validationQuery=SELECT 1
+druid.testWhileIdle=true
+druid.testOnBorrow=false
+druid.testOnReturn=false
+druid.filters=stat
