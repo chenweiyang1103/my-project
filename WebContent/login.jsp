@@ -61,6 +61,10 @@
                 <input type="password" id="password" name="password"
                        placeholder="请输入密码" required>
             </div>
+            <label style="display:flex;align-items:center;gap:8px;margin:14px 0 2px;font-size:0.9rem;color:#64748b;cursor:pointer;user-select:none;">
+                <input type="checkbox" name="remember" id="remember" style="accent-color:#6366f1;width:15px;height:15px;cursor:pointer;">
+                记住我（下次自动登录）
+            </label>
             <button type="submit" class="auth-btn auth-btn-primary">登 录</button>
         </form>
 

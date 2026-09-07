@@ -101,23 +101,37 @@ public class AIExamServlet extends HttpServlet {
         int fillNum   = parseInt(req.getParameter("fillNum"), 0);
         int multiNum  = parseInt(req.getParameter("multiNum"), 0);
         int shortNum  = parseInt(req.getParameter("shortNum"), 0);
+        boolean hasReading = "on".equals(req.getParameter("hasReading"));
+        int readingNum = parseInt(req.getParameter("readingNum"), 0);
         boolean saveToDB = "on".equals(req.getParameter("saveToDB"));
 
-        // 校验
-        if (topic == null || topic.trim().isEmpty()) {
-            req.setAttribute("error", "请输入知识点/主题");
-            req.setAttribute("topics", AIService.getTopicSuggestions());
-            req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
-            return;
-        }
-        if (singleNum + judgeNum + fillNum + multiNum <= 0 && shortNum <= 0) {
-            req.setAttribute("error", "请至少选择一道题目");
-            req.setAttribute("topics", AIService.getTopicSuggestions());
-            req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
-            return;
+        // 校验阅读理解的特殊规则
+        if (hasReading) {
+            // 勾选了阅读理解
+            if (readingNum <= 0) {
+                req.setAttribute("error", "请选择阅读理解数量（每篇5道题）");
+                req.setAttribute("topics", AIService.getTopicSuggestions());
+                req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
+                return;
+            }
+            // 阅读理解模式：只生成阅读理解题（每篇含5道单选题），其余题型强制归零
+            singleNum = 0;
+            judgeNum = 0;
+            fillNum = 0;
+            multiNum = 0;
+            shortNum = 0;
+        } else {
+            // 没有勾选阅读理解，必须有其他题型
+            if (singleNum + judgeNum + fillNum + multiNum + shortNum <= 0) {
+                req.setAttribute("error", "请至少选择一道题目");
+                req.setAttribute("topics", AIService.getTopicSuggestions());
+                req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
+                return;
+            }
         }
 
-        generateAndForward(req, resp, topic, difficulty, singleNum, judgeNum, fillNum, multiNum, shortNum, saveToDB, false);
+        boolean deep = "on".equals(req.getParameter("deep")) || "true".equals(req.getParameter("deep"));
+        generateAndForward(req, resp, topic, difficulty, singleNum, judgeNum, fillNum, multiNum, shortNum, hasReading, readingNum, saveToDB, false, deep);
     }
 
     /**
@@ -126,7 +140,8 @@ public class AIExamServlet extends HttpServlet {
      */
     private void generateAndForward(HttpServletRequest req, HttpServletResponse resp,
             String topic, int difficulty, int singleNum, int judgeNum, int fillNum,
-            int multiNum, int shortNum, boolean saveToDB, boolean skipSetupOnError)
+            int multiNum, int shortNum,
+            boolean hasReading, int readingNum, boolean saveToDB, boolean skipSetupOnError, boolean deep)
             throws ServletException, IOException {
 
         // 初始化 AI
@@ -134,41 +149,78 @@ public class AIExamServlet extends HttpServlet {
         try {
             aiService = new AIService();
         } catch (IOException e) {
-            if (skipSetupOnError) {
-                req.setAttribute("error", "AI 服务初始化失败: " + e.getMessage());
+            // 初始化失败不抛 500，回设置页友好提示
+            req.setAttribute("error", "AI 服务初始化失败: " + e.getMessage());
+            req.setAttribute("topics", AIService.getTopicSuggestions());
+            req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
+            return;
+        }
+
+        List<Question> examPaper = new ArrayList<>();
+
+        // 深度模式且无阅读理解：分块并行请求推理模型，总耗时≈最慢一块，大幅加速
+        if (deep && !hasReading) {
+            try {
+                examPaper = aiService.generateMixedBatch(topic, difficulty, singleNum, judgeNum, fillNum, multiNum, shortNum, deep);
+                // 解答题标记 examType
+                for (Question q : examPaper) {
+                    if (q.getType() == 5) q.setExamType(1);
+                }
+                // 入库
+                for (Question q : examPaper) {
+                    int realId = questionDAO.add(q);
+                    if (realId > 0) q.setId(realId);
+                    else q.setId(-1);
+                }
+                if (saveToDB) {
+                    req.setAttribute("info", "已保存题目到题库");
+                }
+            } catch (IOException e) {
+                // 深度模式偶发失败（超时/网关抖动）不抛 500，统一回设置页给出友好提示可重试
+                String msg = e.getMessage() != null ? e.getMessage() : "未知错误";
+                if (msg.contains("timed out") || msg.contains("超时")) {
+                    msg = "推理超时（深度模式耗时较长）";
+                }
+                req.setAttribute("error", "深度出题失败：" + msg + "。已自动重试仍失败，请稍后重试、减少题量或改用普通模式。");
                 req.setAttribute("topics", AIService.getTopicSuggestions());
                 req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
                 return;
             }
-            throw e;
-        }
-
-        // 并行出题
-        List<Question> examPaper = new ArrayList<>();
-        ExecutorService executor = Executors.newFixedThreadPool(4);
+        } else {
+        // 普通模式或含阅读理解：并行出题
+        ExecutorService executor = Executors.newFixedThreadPool(8);
         try {
             CompletableFuture<List<Question>> singleFuture = singleNum > 0
-                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 1, singleNum), executor)
+                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 1, singleNum, deep), executor)
                 : CompletableFuture.completedFuture(Collections.emptyList());
             CompletableFuture<List<Question>> judgeFuture = judgeNum > 0
-                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 2, judgeNum), executor)
+                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 2, judgeNum, deep), executor)
                 : CompletableFuture.completedFuture(Collections.emptyList());
             CompletableFuture<List<Question>> fillFuture = fillNum > 0
-                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 3, fillNum), executor)
+                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 3, fillNum, deep), executor)
                 : CompletableFuture.completedFuture(Collections.emptyList());
             CompletableFuture<List<Question>> multiFuture = multiNum > 0
-                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 4, multiNum), executor)
+                ? CompletableFuture.supplyAsync(() -> wrapGenerate(aiService, topic, difficulty, 4, multiNum, deep), executor)
                 : CompletableFuture.completedFuture(Collections.emptyList());
             CompletableFuture<List<Question>> shortFuture = shortNum > 0
-                ? CompletableFuture.supplyAsync(() -> wrapShortGenerate(aiService, topic, difficulty, shortNum), executor)
+                ? CompletableFuture.supplyAsync(() -> wrapShortGenerate(aiService, topic, difficulty, shortNum, deep), executor)
+                : CompletableFuture.completedFuture(Collections.emptyList());
+            CompletableFuture<List<Question>> readingFuture = hasReading && readingNum > 0
+                ? CompletableFuture.supplyAsync(() -> generateReadingComprehensions(aiService, topic, difficulty, readingNum, deep), executor)
                 : CompletableFuture.completedFuture(Collections.emptyList());
 
-            List<Question> singleList = singleFuture.get();
-            List<Question> judgeList  = judgeFuture.get();
-            List<Question> fillList   = fillFuture.get();
-            List<Question> multiList  = multiFuture.get();
-            List<Question> shortList  = shortFuture.get();
+            // 等待所有并行任务完成
+            int futureTimeout = deep ? 320 : 60;
+            List<Question> singleList = singleFuture.get(futureTimeout, TimeUnit.SECONDS);
+            List<Question> judgeList  = judgeFuture.get(futureTimeout, TimeUnit.SECONDS);
+            List<Question> fillList   = fillFuture.get(futureTimeout, TimeUnit.SECONDS);
+            List<Question> multiList  = multiFuture.get(futureTimeout, TimeUnit.SECONDS);
+            List<Question> shortList  = shortFuture.get(futureTimeout, TimeUnit.SECONDS);
+            List<Question> readingList = readingFuture.get(futureTimeout, TimeUnit.SECONDS);
 
+            examPaper.addAll(readingList); // 阅读理解放在最前面
+            int singleOff = examPaper.size();
+            for (Question q : singleList) q.setId(q.getId() + singleOff);
             examPaper.addAll(singleList);
             int judgeOff = examPaper.size();
             for (Question q : judgeList) q.setId(q.getId() + judgeOff);
@@ -209,10 +261,20 @@ public class AIExamServlet extends HttpServlet {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("AI 出题被中断", e);
+        } catch (java.util.concurrent.TimeoutException e) {
+            if (skipSetupOnError) {
+                req.setAttribute("error", "AI 出题超时，深度模式推理时间较长，请减少题目数量或使用普通模式重试");
+                req.setAttribute("topics", AIService.getTopicSuggestions());
+                req.getRequestDispatcher("/aiExamSetup.jsp").forward(req, resp);
+                executor.shutdown();
+                return;
+            }
+            throw new IOException("AI 出题超时，深度模式推理时间较长，请减少题目数量或使用普通模式重试", e);
         } finally {
             executor.shutdown();
             try { executor.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
         }
+        } // end of else (非深度模式)
 
         // 存入 Session + 缓存 → 跳转答题
         HttpSession session = req.getSession();
@@ -233,16 +295,34 @@ public class AIExamServlet extends HttpServlet {
         resp.sendRedirect("exam");
     }
 
-    private List<Question> wrapGenerate(AIService ai, String topic, int diff, int type, int count) {
-        try { return ai.generateQuestions(topic, diff, type, count); }
+    private List<Question> wrapGenerate(AIService ai, String topic, int diff, int type, int count, boolean deep) {
+        try { return ai.generateQuestions(topic, diff, type, count, deep); }
         catch (IOException e) { throw new RuntimeException(e); }
     }
-    private List<Question> wrapShortGenerate(AIService ai, String topic, int diff, int count) {
-        try { return ai.generateShortAnswer(topic, diff, count); }
+    private List<Question> wrapShortGenerate(AIService ai, String topic, int diff, int count, boolean deep) {
+        try { return ai.generateShortAnswer(topic, diff, count, deep); }
         catch (IOException e) { throw new RuntimeException(e); }
     }
 
     private int parseInt(String s, int defaultVal) {
         try { return Integer.parseInt(s); } catch (NumberFormatException e) { return defaultVal; }
+    }
+
+    /**
+     * 生成阅读理解题目（每篇5道单选题）
+     * 复用 AIService 的“阅读理解模式”：先让 AI 写一篇英文短文，再基于短文出5道题。
+     * 每道题的 title 形如 【短文内容】N. 题干，exam.jsp 会只显示一次短文、逐题渲染。
+     */
+    private List<Question> generateReadingComprehensions(AIService ai, String topic, int difficulty, int passageCount, boolean deep) {
+        List<Question> readingComprehensions = new ArrayList<>();
+        for (int i = 0; i < passageCount; i++) {
+            try {
+                // 每篇返回 5 道单选题，短文只嵌在第一题里
+                readingComprehensions.addAll(ai.generateReadingComprehension(topic, difficulty, deep));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        }
+        return readingComprehensions;
     }
 }

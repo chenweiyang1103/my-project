@@ -83,6 +83,7 @@
         </div>
         <div class="topbar-right">
             <span class="user-welcome">👋 <%= currentUser.getUsername() %></span>
+            <a href="ai-benchmark" class="btn-auth btn-login" style="background:#eef2ff;color:#4338ca;">🧪 出题基准测试</a>
             <a href="dashboard" class="btn-auth btn-login" style="background:#f1f5f9;color:#475569;">📊 仪表盘</a>
             <a href="user?action=logout" class="btn-auth btn-logout">🚪 退出</a>
         </div>
@@ -154,6 +155,46 @@
                         </div>
                     </td>
                 </tr>
+                <% } %>
+            </tbody>
+        </table>
+    </div>
+
+    <!-- 最近调用明细（诊断耗时用） -->
+    <div class="panel">
+        <h3>🕒 最近 20 次调用明细</h3>
+        <table class="type-table">
+            <thead>
+                <tr>
+                    <th>时间</th>
+                    <th>类型</th>
+                    <th>模型</th>
+                    <th>耗时</th>
+                    <th>入/出字符</th>
+                    <th>状态</th>
+                </tr>
+            </thead>
+            <tbody>
+                <% List<Map<String, Object>> recentCalls = (List<Map<String, Object>>) request.getAttribute("recentCalls");
+                   if (recentCalls != null && !recentCalls.isEmpty()) {
+                       for (Map<String, Object> c : recentCalls) {
+                           long d = c.get("durationMs") != null ? ((Number)c.get("durationMs")).longValue() : 0;
+                           boolean ok = Boolean.TRUE.equals(c.get("success"));
+                           String dur = d >= 60000 ? String.format("%.1f分", d / 60000.0)
+                                      : d >= 1000 ? String.format("%.1f秒", d / 1000.0)
+                                      : d + "ms";
+                %>
+                <tr>
+                    <td style="color:#64748b;font-size:0.85rem;"><%= c.get("createTime") %></td>
+                    <td><%= c.get("callType") %><span style="color:#94a3b8;font-size:0.8rem;"> <%= c.get("topic") %></span></td>
+                    <td style="font-size:0.85rem;color:#64748b;"><%= c.get("model") %></td>
+                    <td><strong style="color:<%= d > 120000 ? "#dc2626" : (d > 45000 ? "#d97706" : "#16a34a") %>;"><%= dur %></strong></td>
+                    <td style="font-size:0.85rem;color:#64748b;"><%= c.get("charsIn") %> / <%= c.get("charsOut") %></td>
+                    <td><% if (ok) { %><span style="color:#16a34a;">✓ 成功</span><% } else { %><span style="color:#dc2626;" title="<%= c.get("errorMsg") %>">✗ 失败</span><% } %></td>
+                </tr>
+                <%     }
+                   } else { %>
+                <tr><td colspan="6" style="text-align:center;color:#94a3b8;">暂无调用记录</td></tr>
                 <% } %>
             </tbody>
         </table>

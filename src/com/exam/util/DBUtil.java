@@ -148,21 +148,25 @@ public class DBUtil {
                 + "password VARCHAR(128) NOT NULL, role VARCHAR(20) NOT NULL DEFAULT 'user',"
                 + "create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
             stmt.execute("CREATE TABLE IF NOT EXISTS question ("
-                + "id INT AUTO_INCREMENT PRIMARY KEY, type TINYINT NOT NULL, title VARCHAR(500) NOT NULL,"
+                + "id INT AUTO_INCREMENT PRIMARY KEY, type TINYINT NOT NULL, title VARCHAR(2000) NOT NULL,"
                 + "optionA VARCHAR(300) DEFAULT '', optionB VARCHAR(300) DEFAULT '',"
                 + "optionC VARCHAR(300) DEFAULT '', optionD VARCHAR(300) DEFAULT '',"
-                + "answer VARCHAR(10) NOT NULL, explanation VARCHAR(500) DEFAULT '',"
-                + "reference_answer VARCHAR(500) DEFAULT '', score INT NOT NULL DEFAULT 5,"
+                + "answer VARCHAR(500) NOT NULL, explanation VARCHAR(2000) DEFAULT '',"
+                + "reference_answer VARCHAR(8000) DEFAULT '', score INT NOT NULL DEFAULT 5,"
                 + "category VARCHAR(50) DEFAULT '', exam_type TINYINT DEFAULT 1,"
-                + "similarity_key VARCHAR(64) DEFAULT '', create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
+                + "similarity_key VARCHAR(64) DEFAULT '', create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                + "language VARCHAR(20) DEFAULT '', languages VARCHAR(50) DEFAULT '',"
+                + "starter_code VARCHAR(8000) DEFAULT '',"
+                + "test_cases VARCHAR(8000) DEFAULT '', reference_code VARCHAR(8000) DEFAULT '',"
+                + "time_limit_ms INT DEFAULT 2000, memory_limit_mb INT DEFAULT 256)");
             stmt.execute("CREATE TABLE IF NOT EXISTS score ("
                 + "id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL DEFAULT 0,"
                 + "student_name VARCHAR(50) NOT NULL, total_score INT NOT NULL DEFAULT 0,"
                 + "exam_detail CLOB, exam_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
             stmt.execute("CREATE TABLE IF NOT EXISTS wrong_question ("
                 + "id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, question_id INT NOT NULL,"
-                + "user_answer VARCHAR(1000) DEFAULT '', exam_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
-                + "category VARCHAR(64) DEFAULT '', UNIQUE (user_id, question_id))");
+                + "user_answer CLOB, exam_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                + "category VARCHAR(64) DEFAULT '', pinned TINYINT DEFAULT 0, UNIQUE (user_id, question_id))");
             stmt.execute("CREATE TABLE IF NOT EXISTS exam_progress ("
                 + "id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, exam_key VARCHAR(64) NOT NULL,"
                 + "answers_json CLOB, deadline BIGINT DEFAULT 0,"
@@ -179,7 +183,8 @@ public class DBUtil {
                 + "is_active TINYINT DEFAULT 1, create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
             stmt.execute("CREATE TABLE IF NOT EXISTS subject ("
                 + "id INT AUTO_INCREMENT PRIMARY KEY, goal_id INT NOT NULL, parent_id INT DEFAULT NULL,"
-                + "name VARCHAR(50) NOT NULL, icon VARCHAR(20) DEFAULT '?', sort_order INT DEFAULT 0)");
+                + "name VARCHAR(50) NOT NULL, icon VARCHAR(20) DEFAULT '?', sort_order INT DEFAULT 0,"
+                + "progress INT DEFAULT 0)");
             stmt.execute("CREATE TABLE IF NOT EXISTS knowledge_point ("
                 + "id INT AUTO_INCREMENT PRIMARY KEY, subject_id INT NOT NULL, name VARCHAR(100) NOT NULL,"
                 + "sort_order INT DEFAULT 0)");
@@ -196,6 +201,64 @@ public class DBUtil {
                 + "topic VARCHAR(200) DEFAULT '', model VARCHAR(64) DEFAULT '', duration_ms INT DEFAULT 0,"
                 + "success TINYINT DEFAULT 1, chars_in INT DEFAULT 0, chars_out INT DEFAULT 0,"
                 + "error_msg VARCHAR(500) DEFAULT '', create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP)");
+            stmt.execute("CREATE TABLE IF NOT EXISTS study_plan ("
+                + "id INT AUTO_INCREMENT PRIMARY KEY, goal_id INT NOT NULL, user_id INT NOT NULL,"
+                + "title VARCHAR(100) DEFAULT '', major VARCHAR(100) DEFAULT '', school VARCHAR(100) DEFAULT '',"
+                + "daily_minutes INT DEFAULT 0, phases_json CLOB,"
+                + "create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE (goal_id))");
+            stmt.execute("CREATE TABLE IF NOT EXISTS daily_task ("
+                + "id INT AUTO_INCREMENT PRIMARY KEY, goal_id INT NOT NULL, user_id INT NOT NULL,"
+                + "plan_date DATE NOT NULL, subject_id INT DEFAULT NULL, subject_name VARCHAR(50) DEFAULT '',"
+                + "target_count INT DEFAULT 0, done_count INT DEFAULT 0,"
+                + "UNIQUE (goal_id, plan_date, subject_id))");
+            stmt.execute("CREATE TABLE IF NOT EXISTS calendar_event ("
+                + "id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL,"
+                + "event_key VARCHAR(64) NOT NULL, title VARCHAR(200) DEFAULT '',"
+                + "event_date DATE DEFAULT NULL, event_month VARCHAR(7) DEFAULT '',"
+                + "category VARCHAR(20) DEFAULT 'official', is_custom TINYINT DEFAULT 0,"
+                + "note VARCHAR(500) DEFAULT '', checked TINYINT DEFAULT 0,"
+                + "create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE (user_id, event_key))");
+            stmt.execute("CREATE TABLE IF NOT EXISTS dream_profile ("
+                + "id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL,"
+                + "target_school VARCHAR(100) DEFAULT '', target_major VARCHAR(100) DEFAULT '',"
+                + "target_salary INT DEFAULT 0, target_score INT DEFAULT 0,"
+                + "motivation VARCHAR(500) DEFAULT '', campus_image VARCHAR(500) DEFAULT '',"
+                + "favorite_cars VARCHAR(500) DEFAULT '',"
+                + "douyin_url VARCHAR(500) DEFAULT '',"
+                + "create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                + "update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                + "UNIQUE (user_id))");
+            // 为旧库补充 favorite_cars 列（幂等）
+            stmt.execute("ALTER TABLE dream_profile ADD COLUMN IF NOT EXISTS favorite_cars VARCHAR(500) DEFAULT ''");
+            // 为旧库补充 douyin_url 列（幂等）
+            stmt.execute("ALTER TABLE dream_profile ADD COLUMN IF NOT EXISTS douyin_url VARCHAR(500) DEFAULT ''");
+            // 为旧库补充 subject.progress 列（H2 支持 IF NOT EXISTS）
+            stmt.execute("ALTER TABLE subject ADD COLUMN IF NOT EXISTS progress INT DEFAULT 0");
+            // 为旧库补充编程题相关列（幂等）
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS language VARCHAR(20) DEFAULT ''");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS languages VARCHAR(50) DEFAULT ''");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS starter_code VARCHAR(8000) DEFAULT ''");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS test_cases VARCHAR(8000) DEFAULT ''");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS reference_code VARCHAR(8000) DEFAULT ''");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS time_limit_ms INT DEFAULT 2000");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS memory_limit_mb INT DEFAULT 256");
+            stmt.execute("ALTER TABLE question ADD COLUMN IF NOT EXISTS program_mode INT DEFAULT 0");
+            // 错题固定标记：手动加入的错题（pinned=1）答对后不自动移除
+            stmt.execute("ALTER TABLE wrong_question ADD COLUMN IF NOT EXISTS pinned TINYINT DEFAULT 0");
+            // 旧库字段扩容（幂等）：题干/答案/解析过短会导致编程题、材料题加入错题本时插入失败
+            try {
+                stmt.execute("ALTER TABLE question ALTER COLUMN title SET DATA TYPE VARCHAR(2000)");
+                stmt.execute("ALTER TABLE question ALTER COLUMN answer SET DATA TYPE VARCHAR(500)");
+                stmt.execute("ALTER TABLE question ALTER COLUMN explanation SET DATA TYPE VARCHAR(2000)");
+                stmt.execute("ALTER TABLE question ALTER COLUMN reference_answer SET DATA TYPE VARCHAR(8000)");
+                // 错题答案不限长度（编程题代码可能很长，与 exam_detail 同为 CLOB）
+                stmt.execute("ALTER TABLE wrong_question ALTER COLUMN user_answer SET DATA TYPE CLOB");
+                // SET DATA TYPE 后显式补回非空约束（幂等）
+                stmt.execute("ALTER TABLE question ALTER COLUMN title SET NOT NULL");
+                stmt.execute("ALTER TABLE question ALTER COLUMN answer SET NOT NULL");
+            } catch (SQLException e) {
+                System.err.println("⚠ 字段扩容警告: " + e.getMessage());
+            }
         }
     }
 

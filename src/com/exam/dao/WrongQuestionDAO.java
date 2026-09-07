@@ -15,28 +15,45 @@ public class WrongQuestionDAO {
 
     public void save(WrongQuestion wq) {
         // H2 不支持 ON DUPLICATE KEY UPDATE，改为先查后写
+        // userAnswer 为 null 表示"不改动已记录的答案"（如手动加入错题本时保留原作答）
+        // pinned=1 表示手动固定：已存在时只升不降（自动记录不会把手动固定错题降级）
+        boolean keepAnswer = wq.getUserAnswer() == null;
         if (existsByUserAndQuestion(wq.getUserId(), wq.getQuestionId())) {
-            String sql = "UPDATE wrong_question SET user_answer = ?, exam_time = CURRENT_TIMESTAMP, category = ? " +
-                         "WHERE user_id = ? AND question_id = ?";
+            String sql = keepAnswer
+                    ? "UPDATE wrong_question SET exam_time = CURRENT_TIMESTAMP, category = ?, " +
+                      "pinned = CASE WHEN ? = 1 THEN 1 ELSE pinned END " +
+                      "WHERE user_id = ? AND question_id = ?"
+                    : "UPDATE wrong_question SET user_answer = ?, exam_time = CURRENT_TIMESTAMP, category = ?, " +
+                      "pinned = CASE WHEN ? = 1 THEN 1 ELSE pinned END " +
+                      "WHERE user_id = ? AND question_id = ?";
             try (Connection conn = DBUtil.getConnection();
                  PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, wq.getUserAnswer() != null ? wq.getUserAnswer() : "");
-                ps.setString(2, wq.getCategory() != null ? wq.getCategory() : "");
-                ps.setInt(3, wq.getUserId());
-                ps.setInt(4, wq.getQuestionId());
+                if (!keepAnswer) {
+                    ps.setString(1, wq.getUserAnswer());
+                    ps.setString(2, wq.getCategory() != null ? wq.getCategory() : "");
+                    ps.setInt(3, wq.getPinned());
+                    ps.setInt(4, wq.getUserId());
+                    ps.setInt(5, wq.getQuestionId());
+                } else {
+                    ps.setString(1, wq.getCategory() != null ? wq.getCategory() : "");
+                    ps.setInt(2, wq.getPinned());
+                    ps.setInt(3, wq.getUserId());
+                    ps.setInt(4, wq.getQuestionId());
+                }
                 ps.executeUpdate();
             } catch (SQLException e) {
                 System.err.println("[WrongQuestionDAO] 更新错题失败: " + e.getMessage());
             }
         } else {
-            String sql = "INSERT INTO wrong_question (user_id, question_id, user_answer, exam_time, category) " +
-                         "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?)";
+            String sql = "INSERT INTO wrong_question (user_id, question_id, user_answer, exam_time, category, pinned) " +
+                         "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?)";
             try (Connection conn = DBUtil.getConnection();
                  PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setInt(1, wq.getUserId());
                 ps.setInt(2, wq.getQuestionId());
                 ps.setString(3, wq.getUserAnswer() != null ? wq.getUserAnswer() : "");
                 ps.setString(4, wq.getCategory() != null ? wq.getCategory() : "");
+                ps.setInt(5, wq.getPinned());
                 ps.executeUpdate();
             } catch (SQLException e) {
                 System.err.println("[WrongQuestionDAO] 保存错题失败: " + e.getMessage());
@@ -63,7 +80,7 @@ public class WrongQuestionDAO {
     public List<WrongQuestion> findPageByUserId(int userId, int page, int pageSize) {
         List<WrongQuestion> list = new ArrayList<>();
         String sql = "SELECT wq.*, q.type, q.title, q.optionA, q.optionB, q.optionC, q.optionD, " +
-                     "q.answer, q.explanation, q.score, q.category AS q_category " +
+                     "q.answer, q.explanation, q.score, q.category AS q_category, q.reference_code " +
                      "FROM wrong_question wq " +
                      "LEFT JOIN question q ON wq.question_id = q.id " +
                      "WHERE wq.user_id = ? " +
@@ -107,6 +124,7 @@ public class WrongQuestionDAO {
             s = rs.getString("explanation"); q.setExplanation(s != null ? s : "");
             q.setScore(rs.getInt("score"));
             s = rs.getString("q_category"); q.setCategory(s != null ? s : "");
+            s = rs.getString("reference_code"); q.setReferenceCode(s != null ? s : "");
         }
         wq.setQuestion(q);
         return wq;
@@ -128,7 +146,7 @@ public class WrongQuestionDAO {
     public List<WrongQuestion> findPageByUserIdAndCategory(int userId, String category, int page, int pageSize) {
         List<WrongQuestion> list = new ArrayList<>();
         String sql = "SELECT wq.*, q.type, q.title, q.optionA, q.optionB, q.optionC, q.optionD, " +
-                     "q.answer, q.explanation, q.score, q.category AS q_category " +
+                     "q.answer, q.explanation, q.score, q.category AS q_category, q.reference_code " +
                      "FROM wrong_question wq " +
                      "LEFT JOIN question q ON wq.question_id = q.id " +
                      "WHERE wq.user_id = ? AND wq.category = ? " +
@@ -203,7 +221,8 @@ public class WrongQuestionDAO {
     }
 
     public void deleteByUserAndQuestion(int userId, int questionId) {
-        String sql = "DELETE FROM wrong_question WHERE user_id = ? AND question_id = ?";
+        // 答对自动清除只针对自动记录的错题；手动固定（pinned=1）的保留，需手动删除
+        String sql = "DELETE FROM wrong_question WHERE user_id = ? AND question_id = ? AND (pinned IS NULL OR pinned = 0)";
         try (Connection conn = DBUtil.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, userId);

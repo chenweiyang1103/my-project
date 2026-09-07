@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f9a8d4"/>
+      <stop offset="0.6" stop-color="#fbcfe8"/>
+      <stop offset="1" stop-color="#fdf2f8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" fill="url(#sky)"/>
+
+  <!-- 地面/道路 -->
+  <rect y="230" width="1200" height="70" fill="#f0c9d8"/>
+  <path d="M560 300 L640 300 L610 230 L590 230 Z" fill="#e8b7c8"/>
+
+  <!-- 樱花树冠 -->
+  <g fill="#f472b6">
+    <ellipse cx="160" cy="130" rx="120" ry="95"/>
+    <ellipse cx="90" cy="160" rx="80" ry="65"/>
+    <ellipse cx="240" cy="165" rx="80" ry="65"/>
+    <ellipse cx="1040" cy="130" rx="120" ry="95"/>
+    <ellipse cx="970" cy="160" rx="80" ry="65"/>
+    <ellipse cx="1120" cy="165" rx="80" ry="65"/>
+    <ellipse cx="600" cy="110" rx="100" ry="75"/>
+  </g>
+  <g fill="#fb7185" opacity="0.6">
+    <ellipse cx="180" cy="120" rx="90" ry="65"/>
+    <ellipse cx="1020" cy="120" rx="90" ry="65"/>
+    <ellipse cx="600" cy="100" rx="70" ry="50"/>
+  </g>
+
+  <!-- 树干 -->
+  <rect x="150" y="180" width="20" height="70" fill="#7c4a3a"/>
+  <rect x="1030" y="180" width="20" height="70" fill="#7c4a3a"/>
+  <rect x="592" y="150" width="16" height="90" fill="#7c4a3a"/>
+
+  <!-- 飘落的花瓣 -->
+  <g fill="#f9a8d4" opacity="0.9">
+    <circle cx="330" cy="120" r="5"/><circle cx="360" cy="170" r="4"/><circle cx="300" cy="210" r="5"/>
+    <circle cx="780" cy="120" r="5"/><circle cx="820" cy="180" r="4"/><circle cx="860" cy="150" r="5"/>
+    <circle cx="700" cy="210" r="4"/><circle cx="500" cy="200" r="5"/><circle cx="480" cy="140" r="4"/>
+  </g>
+</svg>

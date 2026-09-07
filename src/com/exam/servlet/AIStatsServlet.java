@@ -10,6 +10,7 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import javax.servlet.http.HttpSession;
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -36,6 +37,10 @@ public class AIStatsServlet extends HttpServlet {
         // 按类型统计
         Map<String, Map<String, Object>> byType = AICallLogDAO.getStatsByType();
         req.setAttribute("byType", byType);
+
+        // 最近调用明细（诊断耗时/失败用）
+        List<Map<String, Object>> recent = AICallLogDAO.getRecentCalls(20);
+        req.setAttribute("recentCalls", recent);
 
         req.getRequestDispatcher("/stats.jsp").forward(req, resp);
     }

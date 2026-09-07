@@ -27,7 +27,7 @@
 <head>
     <meta charset="UTF-8">
     <title>试卷详情 - 考研智能刷题平台</title>
-    <link rel="stylesheet" href="css/style.css?v=17">
+    <link rel="stylesheet" href="css/style.css?v=39">
     <%@ include file="mathjax.jsp" %>
 </head>
 <body>
@@ -70,16 +70,30 @@
                 </button>
                 <% } %>
             </div>
-            <div class="question-title"><%= q.getTitleHtml() %></div>
-            <% if (q.getType() != 3) { %>
+            <div class="question-title"><%= q.getType() == 6 ? q.getProgrammingTitleHtml() : q.getTitleHtml() %></div>
+            <% if (q.getType() == 6) { %>
+            <div class="code-review">
+                <div class="your-answer"><strong>你的代码：</strong></div>
+                <pre class="code-block"><%= Question.escapeHtml(q.getUserAnswer()) %></pre>
+                <% if (q.getAiJudgment() != null && !q.getAiJudgment().isEmpty()) { %>
+                <div class="judge-result"><strong>⚖️ 判题结果：</strong><%= Question.escapeHtml(q.getAiJudgment()) %></div>
+                <% } %>
+                <% if (q.getReferenceCode() != null && !q.getReferenceCode().isEmpty()) { %>
+                <div class="correct-label"><strong>参考代码：</strong></div>
+                <pre class="code-block"><%= Question.escapeHtml(q.getReferenceCode()) %></pre>
+                <% } %>
+            </div>
+            <% } else if (q.getType() != 3) { %>
             <div class="options result-options"><%= q.getOptionsReviewHtml() %></div>
             <% } else { %>
             <%= q.getOptionsReviewHtml() %>
             <% } %>
+            <% if (q.getType() != 6) { %>
             <div class="answer-compare">
                 <span class="<%= q.isCorrect() ? "your-answer-correct" : "your-answer" %>">你的答案：<strong><%= q.getUserAnswerDisplay() %></strong></span>
                 <span class="correct-label">正确答案：<strong><%= q.getAnswer() %></strong></span>
             </div>
+            <% } %>
             <% if (q.getType() == 3 && q.hasAiJudgment()) { %>
             <div class="explanation-box" style="background:linear-gradient(135deg,#fef3c7 0%,#fffbeb 100%);border-color:#fcd34d;">
                 <div class="explanation-title" style="color:#d97706;">🤖 AI 批改评语</div>
@@ -244,6 +258,40 @@ function doAddToWrongBook(qid, btn, category) {
         btn.disabled = false;
     };
     xhr.send(params);
+}
+</script>
+
+<script>
+// 复制题干中【样例输入/输出】块的内容
+function copyToClipboard(text, btn) {
+    function done(ok) {
+        if (!btn) return;
+        var old = btn.textContent;
+        btn.textContent = ok ? '✓ 已复制' : '✗ 失败';
+        setTimeout(function() { btn.textContent = old; }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function() { done(true); }, function() { done(false); });
+    } else {
+        try {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            var ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            done(ok);
+        } catch (e) { done(false); }
+    }
+}
+function copyCodeSample(btn) {
+    var box = btn && btn.closest ? btn.closest('.code-sample') : null;
+    var body = box ? box.querySelector('.code-sample-body') : null;
+    if (!body) return;
+    copyToClipboard(body.textContent, btn);
 }
 </script>
 </body>

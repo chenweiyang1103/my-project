@@ -10,8 +10,11 @@ api.key=your-api-key-here
 # API 端点（OpenAI 兼容格式）
 api.url=https://api.deepseek.com/v1/chat/completions
 
-# 模型名称
+# 模型名称（通用/质检/判题用）
 api.model=deepseek-chat
+
+# 深度出题模式专用推理模型（勾选「深度模式」时使用；默认快速出题走上面 api.model）
+api.gen_model=deepseek-reasoner
 
 # 最大生成 token 数
 api.max_tokens=4096
@@ -19,5 +22,5 @@ api.max_tokens=4096
 # HTTP 超时（毫秒）
 api.timeout_ms=60000
 
-# 生成温度 (0-1, 越高题目越随机多样，默认 0.85)
-api.temperature=0.85
+# 生成温度 (0-1, 越高题目越随机多样；出题建议 0.3~0.5，越低越严谨)
+api.temperature=0.4

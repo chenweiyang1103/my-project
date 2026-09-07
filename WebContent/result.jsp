@@ -3,6 +3,7 @@
 <%
     String examSource = (String) session.getAttribute("examSource");
     boolean isMaterial = "material".equals(examSource);
+    boolean isProgram = "program".equals(examSource);
     String studentName = (String) request.getAttribute("studentName");
     int earnedScore = (Integer) request.getAttribute("earnedScore");
     int totalScore = (Integer) request.getAttribute("totalScore");
@@ -19,7 +20,7 @@
 <head>
     <meta charset="UTF-8">
     <title>批改结果 - 考研智能刷题平台</title>
-    <link rel="stylesheet" href="css/style.css?v=17">
+    <link rel="stylesheet" href="css/style.css?v=39">
     <%@ include file="mathjax.jsp" %>
 </head>
 <body>
@@ -64,17 +65,29 @@
                     📌 加入错题本
                 </button>
             </div>
-            <div class="question-title"><%= q.getTitleHtml() %></div>
-            <% if (q.getType() != 3 && q.getType() != 5) { %>
+            <div class="question-title"><%= q.getType() == 6 ? q.getProgrammingTitleHtml() : q.getTitleHtml() %></div>
+            <% if (q.getType() != 3 && q.getType() != 5 && q.getType() != 6) { %>
             <div class="options result-options"><%= q.getOptionsReviewHtml() %></div>
             <% } else if (q.getType() == 5) { %>
             <div class="short-answer-review">
                 <div class="your-answer"><strong>你的答案：</strong><%= Question.escapeHtml(q.getUserAnswerDisplay()) %></div>
                 <div class="correct-label"><strong>参考答案：</strong><%= Question.escapeHtml(q.getReferenceAnswer() != null ? q.getReferenceAnswer() : q.getAnswer()) %></div>
             </div>
+            <% } else if (q.getType() == 6) { %>
+            <div class="code-review">
+                <div class="your-answer"><strong>你的代码：</strong></div>
+                <pre class="code-block"><%= Question.escapeHtml(q.getUserAnswer()) %></pre>
+                <% if (q.hasAiJudgment()) { %>
+                <div class="judge-result"><strong>⚖️ 判题结果：</strong><%= Question.escapeHtml(q.getAiJudgment()) %></div>
+                <% } %>
+                <% if (q.getReferenceCode() != null && !q.getReferenceCode().isEmpty()) { %>
+                <div class="correct-label"><strong>参考代码：</strong></div>
+                <pre class="code-block"><%= Question.escapeHtml(q.getReferenceCode()) %></pre>
+                <% } %>
+            </div>
             <% } %>
             <div class="answer-compare">
-                <% if (q.getType() != 5) { %>
+                <% if (q.getType() != 5 && q.getType() != 6) { %>
                 <span class="your-answer">你的答案：<strong><%= q.getUserAnswerDisplay() %></strong></span>
                 <span class="correct-label">正确答案：<strong><%= q.getAnswer() %></strong></span>
                 <% } %>
@@ -120,6 +133,8 @@
     <div class="form-actions">
         <% if (isMaterial) { %>
             <a href="material" class="btn btn-primary">📄 再次上传文件出题</a>
+        <% } else if (isProgram) { %>
+            <a href="program" class="btn btn-primary">💻 再出编程题</a>
         <% } else { %>
             <a href="aiexam" class="btn btn-primary">📝 继续刷题</a>
         <% } %>
@@ -320,6 +335,38 @@
             xhr.onerror = function() { failed++; done++; updateStatus(); };
             xhr.send(params);
         });
+    }
+
+    // 复制题干中的样例块（【样例输入】/【样例输出】）
+    function copyToClipboard(text, btn) {
+        function done(ok) {
+            if (!btn) return;
+            var old = btn.textContent;
+            btn.textContent = ok ? '✓ 已复制' : '✗ 失败';
+            setTimeout(function() { btn.textContent = old; }, 1200);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function() { done(true); }, function() { done(false); });
+        } else {
+            try {
+                var ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                var ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                done(ok);
+            } catch (e) { done(false); }
+        }
+    }
+    function copyCodeSample(btn) {
+        var box = btn && btn.closest ? btn.closest('.code-sample') : null;
+        var body = box ? box.querySelector('.code-sample-body') : null;
+        if (!body) return;
+        copyToClipboard(body.textContent, btn);
     }
 
     </script>

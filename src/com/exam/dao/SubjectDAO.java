@@ -59,6 +59,26 @@ public class SubjectDAO {
         return list;
     }
 
+    /** 根据ID查询科目 */
+    public Subject findById(int subjectId) {
+        String sql = "SELECT * FROM subject WHERE id = ?";
+        Connection conn = null;
+        PreparedStatement ps = null;
+        ResultSet rs = null;
+        try {
+            conn = DBUtil.getConnection();
+            ps = conn.prepareStatement(sql);
+            ps.setInt(1, subjectId);
+            rs = ps.executeQuery();
+            if (rs.next()) return rowToSubject(rs);
+        } catch (SQLException e) {
+            e.printStackTrace();
+        } finally {
+            DBUtil.close(conn, ps, rs);
+        }
+        return null;
+    }
+
     /** 自动创建科目（若不存在） */
     public int createIfNotExists(int goalId, String name, String icon, int sortOrder) {
         List<Subject> existing = findByGoalId(goalId);
@@ -197,6 +217,30 @@ public class SubjectDAO {
         s.setName(rs.getString("name"));
         s.setIcon(rs.getString("icon"));
         s.setSortOrder(rs.getInt("sort_order"));
+        try {
+            s.setProgress(rs.getInt("progress"));
+        } catch (SQLException e) { /* progress 列可能还不存在 */ }
         return s;
+    }
+
+    /** 更新科目的用户自填进度（0-100） */
+    public boolean updateProgress(int subjectId, int progress) {
+        if (progress < 0) progress = 0;
+        if (progress > 100) progress = 100;
+        String sql = "UPDATE subject SET progress = ? WHERE id = ?";
+        Connection conn = null;
+        PreparedStatement ps = null;
+        try {
+            conn = DBUtil.getConnection();
+            ps = conn.prepareStatement(sql);
+            ps.setInt(1, progress);
+            ps.setInt(2, subjectId);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            e.printStackTrace();
+        } finally {
+            DBUtil.close(conn, ps);
+        }
+        return false;
     }
 }

@@ -2,6 +2,7 @@ package com.exam.servlet;
 
 import com.exam.dao.*;
 import com.exam.model.*;
+import com.exam.service.DailyQuoteService;
 
 import javax.servlet.ServletException;
 import javax.servlet.annotation.WebServlet;
@@ -22,6 +23,9 @@ import java.util.*;
 @WebServlet("/dashboard")
 public class DashboardServlet extends HttpServlet {
 
+    /** 每日一题固定为单选题（选择题） */
+    private static final int DAILY_QUESTION_TYPE = 1;
+
     private final GoalDAO goalDAO = new GoalDAO();
     private final SubjectDAO subjectDAO = new SubjectDAO();
     private final KnowledgePointDAO kpDAO = new KnowledgePointDAO();
@@ -30,6 +34,10 @@ public class DashboardServlet extends HttpServlet {
     private final WrongQuestionDAO wrongDAO = new WrongQuestionDAO();
     private final QuestionDAO questionDAO = new QuestionDAO();
     private final UserProgressDAO progressDAO = new UserProgressDAO();
+    private final DailyTaskDAO dailyTaskDAO = new DailyTaskDAO();
+    private final StudyPlanDAO studyPlanDAO = new StudyPlanDAO();
+    private final DreamProfileDAO dreamProfileDAO = new DreamProfileDAO();
+    private final com.exam.dao.DreamMomentDAO dreamMomentDAO = new com.exam.dao.DreamMomentDAO();
 
     @Override
     protected void doGet(HttpServletRequest req, HttpServletResponse resp)
@@ -47,13 +55,8 @@ public class DashboardServlet extends HttpServlet {
 
         // 每日一题打卡页面
         if ("checkin".equals(action)) {
-            try {
-                showDailyChallenge(req, resp, currentUser);
-            } catch (Exception e) {
-                e.printStackTrace();
-                req.setAttribute("error", "每日一题加载失败：" + e.getMessage());
-                showDashboard(req, resp, currentUser);
-            }
+            // 每日一题统一交给 /daily 处理（AI 随机出题 + 科目选择 + 去重）
+            resp.sendRedirect(req.getContextPath() + "/daily");
             return;
         }
 
@@ -101,6 +104,13 @@ public class DashboardServlet extends HttpServlet {
             }
             req.setAttribute("parentSubjects", parentSubjects);
             req.setAttribute("childMap", childMap);
+
+            // 今日任务（每日计划）
+            List<DailyTask> todayTasks = new ArrayList<>();
+            try {
+                todayTasks = dailyTaskDAO.findByGoalIdAndDate(activeGoal.getId(), java.time.LocalDate.now().toString());
+            } catch (Exception e) { /* 表可能还不存在 */ }
+            req.setAttribute("todayTasks", todayTasks);
         }
 
         // 2. 打卡信息（checkin 表可能还不存在）
@@ -143,6 +153,43 @@ public class DashboardServlet extends HttpServlet {
         }
         req.setAttribute("recentScores", recentScores);
 
+        // 6. 梦想愿景墙数据（用户自填的目标院校愿景）
+        DreamProfile dream = dreamProfileDAO.findByUserId(userId);
+        if (dream == null) {
+            dream = new DreamProfile();
+            dream.setUserId(userId);
+        }
+        // 学校/专业为空时，用学习计划里已填的报考院校/专业兜底预填
+        if (activeGoal != null) {
+            try {
+                boolean needSchool = dream.getTargetSchool() == null || dream.getTargetSchool().trim().isEmpty();
+                boolean needMajor = dream.getTargetMajor() == null || dream.getTargetMajor().trim().isEmpty();
+                if (needSchool || needMajor) {
+                    StudyPlan sp = studyPlanDAO.findByGoalId(activeGoal.getId());
+                    if (sp != null) {
+                        if (needSchool) dream.setTargetSchool(sp.getSchool() != null ? sp.getSchool() : "");
+                        if (needMajor) dream.setTargetMajor(sp.getMajor() != null ? sp.getMajor() : "");
+                    }
+                }
+            } catch (Exception e) { /* ignore */ }
+        }
+        req.setAttribute("dream", dream);
+
+        // 上岸幻想时刻：愿景墙展示（表可能还不存在，失败忽略）
+        try {
+            req.setAttribute("dreamMoment", dreamMomentDAO.getContent(userId));
+        } catch (Exception e) { /* ignore */ }
+
+        // 累计答对题数（供愿景墙"价值换算"使用）
+        int totalCorrect = 0;
+        if (progressList != null) {
+            for (UserProgress p : progressList) totalCorrect += p.getTotalCorrect();
+        }
+        req.setAttribute("totalCorrect", totalCorrect);
+
+        // 每日一句走心鸡汤（按日期+用户轮换）
+        req.setAttribute("dailyQuote", DailyQuoteService.getQuote(userId));
+
         req.getRequestDispatcher("/dashboard.jsp").forward(req, resp);
     }
 
@@ -158,8 +205,14 @@ public class DashboardServlet extends HttpServlet {
                 List<Subject> allSubjects = subjectDAO.findByGoalId(activeGoal.getId());
                 List<Subject> childSubjects = new ArrayList<>();
                 Map<Integer, String> parentNames = new HashMap<>();
+                Set<Integer> parentIds = new HashSet<>();
+                for (Subject s : allSubjects) {
+                    if (s.getParentId() > 0) parentIds.add(s.getParentId());
+                }
                 for (Subject s : allSubjects) {
                     if (s.getParentId() > 0) {
+                        childSubjects.add(s);
+                    } else if (!parentIds.contains(s.getId())) {
                         childSubjects.add(s);
                     } else {
                         parentNames.put(s.getId(), s.getName());
@@ -195,7 +248,7 @@ public class DashboardServlet extends HttpServlet {
         }
 
         // 随机抽取一道题
-        Question question = getRandomQuestion(userId);
+        Question question = getRandomQuestion();
         if (question == null) {
             question = new Question();
             question.setId(-1);
@@ -218,28 +271,12 @@ public class DashboardServlet extends HttpServlet {
         req.getRequestDispatcher("/dailyChallenge.jsp").forward(req, resp);
     }
 
-    /** 从题库中随机抽一道题 */
-    private Question getRandomQuestion(int userId) {
+    /** 从题库中随机抽一道单选题（覆盖目标内所有科目） */
+    private Question getRandomQuestion() {
         try {
-            // 先尝试从错题中抽一道来复习
-            List<WrongQuestion> wrongs = wrongDAO.findByUserId(userId);
-            if (wrongs != null && !wrongs.isEmpty()) {
-                int idx = (int) (Math.random() * wrongs.size());
-                WrongQuestion wq = wrongs.get(idx);
-                Question q = questionDAO.findById(wq.getQuestionId());
-                if (q != null) return q;
-            }
+            Question q = questionDAO.randomOneExcluding(null, DAILY_QUESTION_TYPE);
+            if (q != null) return q;
         } catch (Exception ignored) {}
-
-        // 从全部题库随机抽一道
-        try {
-            List<Question> all = questionDAO.findPage(1, 50);
-            if (all != null && !all.isEmpty()) {
-                int idx = (int) (Math.random() * all.size());
-                return all.get(idx);
-            }
-        } catch (Exception ignored) {}
-
         return null;
     }
 
@@ -266,14 +303,18 @@ public class DashboardServlet extends HttpServlet {
             boolean isCorrect = userAnswer.equalsIgnoreCase(correctAnswer);
             boolean success = checkinDAO.checkin(userId, questionId, isCorrect);
 
-            // 错题入错题本
+            // 错题入错题本（按题目所属科目分类，避免落进"未分类"）
             if (!isCorrect && questionId > 0) {
                 try {
                     if (!wrongDAO.existsByUserAndQuestion(userId, questionId)) {
+                        Question wrongQ = questionDAO.findById(questionId);
                         WrongQuestion wq = new WrongQuestion();
                         wq.setUserId(userId);
                         wq.setQuestionId(questionId);
                         wq.setUserAnswer(userAnswer);
+                        if (wrongQ != null && wrongQ.getCategory() != null && !wrongQ.getCategory().isEmpty()) {
+                            wq.setCategory(wrongQ.getCategory());
+                        }
                         wrongDAO.save(wq);
                     }
                 } catch (Exception ignored) {}

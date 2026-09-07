@@ -102,4 +102,39 @@ public class AICallLogDAO {
         }
         return result;
     }
+
+    /** 最近 N 次调用明细（诊断耗时问题用：时间/类型/模型/耗时/出入字符数/错误） */
+    public static List<Map<String, Object>> getRecentCalls(int limit) {
+        List<Map<String, Object>> list = new ArrayList<>();
+        String sql = "SELECT call_type, topic, model, duration_ms, success, chars_in, chars_out, error_msg, create_time " +
+                     "FROM ai_call_log ORDER BY id DESC LIMIT ?";
+        Connection conn = null;
+        PreparedStatement ps = null;
+        ResultSet rs = null;
+        try {
+            conn = DBUtil.getConnection();
+            ps = conn.prepareStatement(sql);
+            ps.setInt(1, limit);
+            rs = ps.executeQuery();
+            while (rs.next()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("callType", rs.getString("call_type"));
+                m.put("topic", rs.getString("topic"));
+                m.put("model", rs.getString("model"));
+                m.put("durationMs", rs.getLong("duration_ms"));
+                m.put("success", rs.getInt("success") == 1);
+                m.put("charsIn", rs.getInt("chars_in"));
+                m.put("charsOut", rs.getInt("chars_out"));
+                m.put("errorMsg", rs.getString("error_msg"));
+                Timestamp ts = rs.getTimestamp("create_time");
+                m.put("createTime", ts != null ? new java.text.SimpleDateFormat("MM-dd HH:mm:ss").format(ts) : "");
+                list.add(m);
+            }
+        } catch (SQLException e) {
+            e.printStackTrace();
+        } finally {
+            DBUtil.close(conn, ps, rs);
+        }
+        return list;
+    }
 }

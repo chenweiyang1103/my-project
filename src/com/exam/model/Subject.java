@@ -11,6 +11,7 @@ public class Subject {
     private String name;
     private String icon;
     private int sortOrder;
+    private int progress;    // 用户自填进度 0-100（用于生成学习计划）
 
     public Subject() {}
 
@@ -49,4 +50,7 @@ public class Subject {
 
     public int getSortOrder() { return sortOrder; }
     public void setSortOrder(int sortOrder) { this.sortOrder = sortOrder; }
+
+    public int getProgress() { return progress; }
+    public void setProgress(int progress) { this.progress = progress; }
 }

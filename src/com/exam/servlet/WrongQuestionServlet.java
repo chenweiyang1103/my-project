@@ -35,6 +35,7 @@ public class WrongQuestionServlet extends HttpServlet {
         }
 
         String category = req.getParameter("category");
+        String nocat = req.getParameter("nocat");
         int page = pageParam(req);
 
         // 加载所有分类（笔记本和列表视图共用）
@@ -50,8 +51,8 @@ public class WrongQuestionServlet extends HttpServlet {
         req.setAttribute("catCounts", catCounts);
         req.setAttribute("allCats", allCats);
 
-        // 笔记本视图（无 category 参数时显示分类卡片）
-        if (category == null || category.isEmpty()) {
+        // 笔记本视图（无 category 且无 nocat 参数时显示分类卡片）
+        if ((category == null || category.isEmpty()) && !"1".equals(nocat)) {
             req.setAttribute("viewMode", "notebook");
             req.setAttribute("uncategorized", uncategorized);
             req.setAttribute("total", totalAll);
@@ -64,7 +65,6 @@ public class WrongQuestionServlet extends HttpServlet {
         // 列表视图
         int total;
         List<WrongQuestion> list;
-        String nocat = req.getParameter("nocat");
         if ("1".equals(nocat)) {
             // 未分类：category IS NULL OR category = ''
             List<WrongQuestion> all = wrongQuestionDAO.findByUserId(currentUser.getId());
@@ -183,14 +183,17 @@ public class WrongQuestionServlet extends HttpServlet {
                 // 分类：优先使用前端手动选择的分类，否则按题型兜底
                 String category = req.getParameter("category");
                 if (category == null || category.trim().isEmpty()) {
-                    category = type == 1 ? "单选题" : type == 2 ? "判断题" : type == 3 ? "填空题" : type == 4 ? "多选题" : "解答题";
+                    category = type == 1 ? "单选题" : type == 2 ? "判断题" : type == 3 ? "填空题" : type == 4 ? "多选题" : type == 5 ? "解答题" : "编程题";
                 } else {
                     category = category.trim();
                 }
                 WrongQuestion wq = new WrongQuestion();
                 wq.setUserId(currentUser.getId());
                 wq.setQuestionId(questionId);
-                wq.setUserAnswer("");
+                // userAnswer 置 null：若该题已在错题本（此前交卷已记录作答），保留原答案不覆盖
+                wq.setUserAnswer(null);
+                // 手动加入 = 固定错题：之后即使答对也不自动移除
+                wq.setPinned(1);
                 wq.setCategory(category);
                 wrongQuestionDAO.save(wq);
                 resp.getWriter().write("{\"ok\":true}");

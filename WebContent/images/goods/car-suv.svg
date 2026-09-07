@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 150" width="360" height="150" role="img" aria-label="SUV">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ccfbf1"/>
+      <stop offset="1" stop-color="#5eead4"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="180" cy="138" rx="150" ry="10" fill="#0f172a" opacity="0.14"/>
+  <!-- 后轮 -->
+  <circle cx="100" cy="118" r="22" fill="#0f172a"/>
+  <circle cx="100" cy="118" r="11" fill="#64748b"/>
+  <circle cx="100" cy="118" r="5" fill="#cbd5e1"/>
+  <!-- 前轮 -->
+  <circle cx="268" cy="118" r="22" fill="#0f172a"/>
+  <circle cx="268" cy="118" r="11" fill="#64748b"/>
+  <circle cx="268" cy="118" r="5" fill="#cbd5e1"/>
+  <!-- SUV 车身：更高、更方正 -->
+  <path d="M48 118 L54 80 L80 58 L120 48 L150 42 L226 42 L262 50 L300 76 L314 118 Z" fill="url(#body)"/>
+  <!-- 侧窗 -->
+  <path d="M140 48 L166 44 L214 44 L246 50 L262 58 L262 74 L138 74 Z" fill="url(#glass)"/>
+  <!-- 车身高光 -->
+  <path d="M48 118 L314 118 L300 76 L262 50 L80 58 L54 80 Z" fill="none" stroke="#ffffff" stroke-opacity="0.4" stroke-width="3"/>
+  <!-- 前大灯 -->
+  <circle cx="304" cy="86" r="6" fill="#fef9c3"/>
+  <!-- 尾灯 -->
+  <rect x="52" y="82" width="11" height="7" rx="2" fill="#f87171"/>
+</svg>

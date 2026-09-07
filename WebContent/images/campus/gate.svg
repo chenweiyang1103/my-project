@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#31205a"/>
+      <stop offset="0.55" stop-color="#c2410c"/>
+      <stop offset="1" stop-color="#fb923c"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" fill="url(#sky)"/>
+  <circle cx="600" cy="140" r="72" fill="#fde68a" opacity="0.85"/>
+  <circle cx="600" cy="140" r="110" fill="#fde68a" opacity="0.25"/>
+
+  <!-- 远山 -->
+  <path d="M0 220 L180 120 L340 210 L520 150 L760 205 L960 130 L1200 215 L1200 300 L0 300 Z" fill="#4a2b4d" opacity="0.5"/>
+
+  <!-- 地面 -->
+  <rect y="232" width="1200" height="68" fill="#3a2a1c"/>
+
+  <!-- 校门牌坊 -->
+  <rect x="470" y="86" width="34" height="148" fill="#5b4328"/>
+  <rect x="696" y="86" width="34" height="148" fill="#5b4328"/>
+  <rect x="450" y="72" width="300" height="30" rx="4" fill="#6b4f2e"/>
+  <rect x="450" y="118" width="300" height="12" fill="#6b4f2e"/>
+  <rect x="596" y="96" width="8" height="140" fill="#6b4f2e" opacity="0.6"/>
+
+  <!-- 树 -->
+  <g fill="#2f4d3a">
+    <ellipse cx="200" cy="180" rx="80" ry="90"/>
+    <ellipse cx="1000" cy="180" rx="80" ry="90"/>
+  </g>
+  <rect x="190" y="230" width="18" height="60" fill="#3a2a1c"/>
+  <rect x="990" y="230" width="18" height="60" fill="#3a2a1c"/>
+
+  <!-- 飞鸟 -->
+  <g stroke="#2d1b4e" stroke-width="3" fill="none" stroke-linecap="round">
+    <path d="M820 80 q12 -12 24 0 q12 -12 24 0"/>
+    <path d="M300 70 q10 -10 20 0 q10 -10 20 0"/>
+  </g>
+</svg>

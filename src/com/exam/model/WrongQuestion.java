@@ -15,6 +15,7 @@ public class WrongQuestion {
     private String userAnswer;
     private String examTime;
     private String category;      // 当前用户这道错题的分类（按题型自动归类）
+    private int pinned;           // 1 = 手动加入的固定错题：答对也不自动移除，只能手动删
 
     // 关联的题目详情（查询时填充）
     private Question question;
@@ -42,4 +43,7 @@ public class WrongQuestion {
 
     public String getCategory() { return category; }
     public void setCategory(String category) { this.category = category; }
+
+    public int getPinned() { return pinned; }
+    public void setPinned(int pinned) { this.pinned = pinned; }
 }

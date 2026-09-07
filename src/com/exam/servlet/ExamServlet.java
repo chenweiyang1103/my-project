@@ -9,6 +9,7 @@ import org.json.JSONObject;
 
 import javax.servlet.ServletException;
 import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -36,7 +37,7 @@ public class ExamServlet extends HttpServlet {
         // 刚生成完试卷 → 展示答题页
         if (session.getAttribute("examReady") != null) {
             session.removeAttribute("examReady");
-            prepareExamRequest(req, session);
+            prepareExamRequest(req, resp, session);
             req.getRequestDispatcher("/exam.jsp").forward(req, resp);
             return;
         }
@@ -46,9 +47,32 @@ public class ExamServlet extends HttpServlet {
         java.util.List<Question> examPaper =
             (java.util.List<Question>) session.getAttribute("examPaper");
         if (examPaper != null && !examPaper.isEmpty()) {
-            prepareExamRequest(req, session);
+            prepareExamRequest(req, resp, session);
             req.getRequestDispatcher("/exam.jsp").forward(req, resp);
             return;
+        }
+
+        // 会话已过期（如放了很久才回来）：凭 cookie 中的 examKey 从 ExamCache（2 小时有效）恢复同一张试卷
+        String cookieExamKey = null;
+        Cookie[] cookies = req.getCookies();
+        if (cookies != null) {
+            for (Cookie c : cookies) {
+                if ("examKey".equals(c.getName())) { cookieExamKey = c.getValue(); break; }
+            }
+        }
+        if (cookieExamKey != null) {
+            ExamCache.CacheEntry cached = ExamCache.get(cookieExamKey);
+            if (cached != null && cached.questions != null && !cached.questions.isEmpty()) {
+                session = req.getSession(true);
+                session.setAttribute("examPaper", cached.questions);
+                session.setAttribute("examKey", cookieExamKey);
+                session.setAttribute("totalScore", cached.totalScore);
+                User u = (User) session.getAttribute("user");
+                session.setAttribute("studentName", u != null ? u.getUsername() : "匿名");
+                prepareExamRequest(req, resp, session);
+                req.getRequestDispatcher("/exam.jsp").forward(req, resp);
+                return;
+            }
         }
 
         // 默认 → 跳转 AI 出题页（随机出题功能已废弃）
@@ -59,13 +83,21 @@ public class ExamServlet extends HttpServlet {
      * 从 session 提取试卷数据，设置到 request 属性供 JSP 视图使用。
      * 这是标准 MVC 模式：Servlet(Controller) → 设置数据 → JSP(View)
      */
-    private void prepareExamRequest(HttpServletRequest req, HttpSession session) {
+    private void prepareExamRequest(HttpServletRequest req, HttpServletResponse resp, HttpSession session) {
         @SuppressWarnings("unchecked")
         List<Question> examPaper = (List<Question>) session.getAttribute("examPaper");
         String studentName = (String) session.getAttribute("studentName");
         String examKey = (String) session.getAttribute("examKey");
         String examSource = (String) session.getAttribute("examSource");
         Object deadlineObj = session.getAttribute("examDeadline");
+
+        // 写 examKey cookie：会话超时后可凭它从 ExamCache 恢复同一张试卷（TTL 与缓存一致：2 小时）
+        if (examKey != null && !examKey.isEmpty()) {
+            Cookie ck = new Cookie("examKey", examKey);
+            ck.setMaxAge(2 * 60 * 60);
+            ck.setPath(req.getContextPath().isEmpty() ? "/" : req.getContextPath());
+            resp.addCookie(ck);
+        }
 
         // 设置 request 属性，JSP 通过 request.getAttribute 读取
         req.setAttribute("examPaper", examPaper);

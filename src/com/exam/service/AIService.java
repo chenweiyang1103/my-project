@@ -11,7 +11,15 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * AI 出题服务
@@ -21,9 +29,13 @@ import java.util.Properties;
  */
 public class AIService {
 
+    /** 深度模式（reasoner）超时上限：链式推理较慢，给足时间避免超时 500 */
+    private static final int DEEP_TIMEOUT_MS = 300000;
+
     private final String apiKey;
     private final String apiUrl;
     private final String model;
+    private final String genModel;   // 出题专用推理模型（deepseek-reasoner）
     private final int maxTokens;
     private final int timeoutMs;
     private final double temperature;
@@ -60,6 +72,7 @@ public class AIService {
         overrideFromEnv(props, "AI_API_KEY", "api.key");
         overrideFromEnv(props, "AI_API_URL", "api.url");
         overrideFromEnv(props, "AI_MODEL", "api.model");
+        overrideFromEnv(props, "AI_GEN_MODEL", "api.gen_model");
         overrideFromEnv(props, "AI_MAX_TOKENS", "api.max_tokens");
         overrideFromEnv(props, "AI_TIMEOUT_MS", "api.timeout_ms");
         overrideFromEnv(props, "AI_TEMPERATURE", "api.temperature");
@@ -67,9 +80,10 @@ public class AIService {
         this.apiKey = props.getProperty("api.key", "").trim();
         this.apiUrl = props.getProperty("api.url", "https://api.deepseek.com/v1/chat/completions").trim();
         this.model = props.getProperty("api.model", "deepseek-chat").trim();
+        this.genModel = props.getProperty("api.gen_model", "deepseek-reasoner").trim();
         this.maxTokens = Integer.parseInt(props.getProperty("api.max_tokens", "4096").trim());
         this.timeoutMs = Integer.parseInt(props.getProperty("api.timeout_ms", "60000").trim());
-        this.temperature = Double.parseDouble(props.getProperty("api.temperature", "0.85").trim());
+        this.temperature = Double.parseDouble(props.getProperty("api.temperature", "0.4").trim());
         this.visionUrl = props.getProperty("vision.url", this.apiUrl).trim();
         this.visionModel = props.getProperty("vision.model", this.model).trim();
 
@@ -290,17 +304,49 @@ public class AIService {
      * @return 题目列表，每道题有临时序号 ID (1, 2, 3...)
      */
     public List<Question> generateQuestions(String topic, int difficulty, int type, int count) throws IOException {
+        return generateQuestions(topic, difficulty, type, count, false);
+    }
+
+    public List<Question> generateQuestions(String topic, int difficulty, int type, int count, boolean deep) throws IOException {
         if (count <= 0) {
             return new ArrayList<>();
         }
+        List<Question> list = generateQuestionsOnce(topic, difficulty, type, count, deep, null, deep);
+        list = selfVerify(list, topic, deep);
+        // 兜底补生成：题目被校验/质检丢弃导致不足时，重试补齐缺口
+        // 深度模式每次请求较慢，减少重试次数避免超时
+        int maxAttempts = deep ? 1 : 3;
+        int attempts = 0;
+        while (list.size() < count && attempts < maxAttempts) {
+            int deficit = count - list.size();
+            try {
+                List<Question> more = generateQuestionsOnce(topic, difficulty, type, deficit, deep, null, deep);
+                more = selfVerify(more, topic, deep);
+                list.addAll(more);
+            } catch (IOException e) {
+                break; // 重试失败则停止，按已有题目交付
+            }
+            attempts++;
+        }
+        while (list.size() > count) list.remove(list.size() - 1);
+        return list;
+    }
 
+    /**
+     * 单次出题（不含质检，质检由调用方负责，便于基准测试分别计时）。
+     * @param maxTokensOverride 覆盖 max_tokens（null=用默认值；基准测试对比不同 token 预算用）
+     * @param efficiencyHint    是否附加「推理精炼」效率约束（基准测试对比其对耗时/质量的影响）
+     */
+    private List<Question> generateQuestionsOnce(String topic, int difficulty, int type, int count, boolean deep,
+                                                 Integer maxTokensOverride, boolean efficiencyHint) throws IOException {
         // ===== 1. 构造请求体 =====
         boolean isReadingMode = topic.contains("阅读") || topic.contains("完形") || topic.contains("cloze");
         JSONObject body = new JSONObject();
-        body.put("model", model);
-        // 阅读理解需要更大的 token 限制（短文+5道题+选项+解析）
-        body.put("max_tokens", isReadingMode ? 8192 : maxTokens);
-        body.put("temperature", temperature);
+        putGenModel(body, deep);
+        // 阅读理解需要更大的 token 限制（短文+5道题+选项+解析）；深度模式(reasoner)需要额外 token 预算给链式推理
+        int tok = isReadingMode ? 8192 : (deep ? 32768 : maxTokens);
+        if (maxTokensOverride != null) tok = maxTokensOverride;
+        body.put("max_tokens", tok);
 
         JSONArray messages = new JSONArray();
 
@@ -311,7 +357,13 @@ public class AIService {
 
         JSONObject userMsg = new JSONObject();
         userMsg.put("role", "user");
-        userMsg.put("content", buildUserPrompt(topic, difficulty, type, count));
+        String userContent = buildUserPrompt(topic, difficulty, type, count);
+        if (deep && efficiencyHint) {
+            // 深度模式：reasoner 直接出题，要求推理精炼但必须验算（质量优先于速度）
+            userContent += "\n【效率要求】推理过程要精炼高效：每题先规划再验算一遍即可，"
+                    + "严禁对同一题反复验算或推倒重来；把节省的时间用于保证正文 JSON 完整。";
+        }
+        userMsg.put("content", userContent);
         messages.put(userMsg);
 
         body.put("messages", messages);
@@ -319,7 +371,7 @@ public class AIService {
         // ===== 2. 发起 HTTP 请求 =====
         String responseBody;
         try {
-            responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", topic);
+            responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", topic, deep ? DEEP_TIMEOUT_MS : timeoutMs);
         } catch (IOException e) {
             throw new IOException("AI API 请求失败: " + e.getMessage(), e);
         }
@@ -327,8 +379,410 @@ public class AIService {
         // ===== 3. 解析响应（兼容 OpenAI / Anthropic 格式）=====
         String rawText = extractContent(responseBody);
 
-        // ===== 4. 提取并解析 JSON =====
+        // ===== 4. 提取并解析 JSON（质检由调用方 selfVerify 负责）=====
         return parseQuestions(rawText);
+    }
+
+    // ==================== 深度出题基准测试（质量达标下找最快配置） ====================
+
+    /** 一轮基准测试结果（公开字段供 JSP 直接读取） */
+    public static class BenchResult {
+        public String preset;      // 配置代号
+        public String presetDesc;  // 配置说明
+        public String topic;
+        public int requested;
+        public int generated;      // 解析出的题数
+        public int localValid;     // 结构有效（答案字母/选项/解析齐全）
+        public int kept;           // 严格质检后保留
+        public int dropped;        // 严格质检丢弃（硬伤题）
+        public long generateMs;    // 出题耗时（含解析）
+        public long verifyMs;      // 严格质检耗时
+        public long totalMs;
+        public boolean parseOk;
+        public String error;
+        public String time;        // 记录时间 HH:mm:ss
+        public List<Question> questions; // 质检后保留的题目（供逐题人工/AI 验算，页面不展示）
+    }
+
+    /** 预设清单（供页面展示） */
+    public static final String[][] BENCH_PRESETS = {
+        {"A", "现状：32768 token + 推理精炼约束（当前线上配置）"},
+        {"B", "自由思考：32768 token，无精炼约束（对照：约束是否拖慢/提质）"},
+        {"C", "紧凑：16384 token + 推理精炼约束（试能否再快且不截断）"},
+        {"D", "普通模式对照：快模型直出（速度上限参考）"}
+    };
+
+    /**
+     * 跑一轮基准：同一主题/题型/数量，按预设配置出题 → 结构校验 → 严格质检，
+     * 分别记录出题与质检耗时、产出与保留题数。只做测量，不入题库。
+     */
+    public BenchResult benchmarkOnce(String topic, int difficulty, int type, int count, String preset) {
+        BenchResult r = new BenchResult();
+        r.topic = topic;
+        r.requested = count;
+        r.time = new SimpleDateFormat("HH:mm:ss").format(new Date());
+        for (String[] p : BENCH_PRESETS) {
+            if (p[0].equalsIgnoreCase(preset)) { r.preset = p[0]; r.presetDesc = p[1]; break; }
+        }
+        if (r.preset == null) { r.preset = "A"; r.presetDesc = BENCH_PRESETS[0][1]; }
+
+        boolean deep;
+        Integer tokOverride = null;
+        boolean hint;
+        switch (r.preset) {
+            case "B": deep = true;  hint = false; break;
+            case "C": deep = true;  hint = true;  tokOverride = 16384; break;
+            case "D": deep = false; hint = false; break;
+            default:  deep = true;  hint = true;  break; // A
+        }
+
+        try {
+            long t0 = System.currentTimeMillis();
+            List<Question> qs = generateQuestionsOnce(topic, difficulty, type, count, deep, tokOverride, hint);
+            r.generateMs = System.currentTimeMillis() - t0;
+            r.parseOk = true;
+            r.generated = qs.size();
+            r.localValid = countStructurallyValid(qs);
+
+            // 严格质检（keep/drop）作为质量代理：硬伤题越多 → kept 越少
+            long t1 = System.currentTimeMillis();
+            List<Question> after = selfVerify(qs, topic, deep);
+            r.verifyMs = System.currentTimeMillis() - t1;
+            r.kept = after.size();
+            r.dropped = qs.size() - r.kept;
+            r.questions = after;
+        } catch (Exception e) {
+            r.error = e.getMessage() != null ? e.getMessage() : e.toString();
+            if (r.error.length() > 300) r.error = r.error.substring(0, 300);
+            if (r.generateMs == 0) r.generateMs = 0;
+        }
+        r.totalMs = r.generateMs + r.verifyMs;
+        return r;
+    }
+
+    /** 结构有效性统计：答案字母合法、解析非空（数值对错交给 AI 严格质检） */
+    private int countStructurallyValid(List<Question> qs) {
+        int ok = 0;
+        for (Question q : qs) {
+            String a = q.getAnswer() == null ? "" : q.getAnswer().trim().toUpperCase();
+            boolean ansOk;
+            switch (q.getType()) {
+                case 1: ansOk = a.matches("[A-D]"); break;
+                case 4: ansOk = a.matches("[A-D]{2,4}") && a.chars().distinct().count() == a.length(); break;
+                case 2: ansOk = a.matches("[A-D]|对|错|正确|错误"); break;
+                default: ansOk = !a.isEmpty(); break;
+            }
+            boolean expOk = q.getExplanation() != null && q.getExplanation().trim().length() >= 10;
+            if (ansOk && expOk) ok++;
+        }
+        return ok;
+    }
+
+    /** 深度模式最大并行分块数（也是并发上限，避免触发限流） */
+    private static final int DEEP_MAX_PARALLEL = 4;
+
+    /**
+     * 深度模式批量出题：把题目切成最多 DEEP_MAX_PARALLEL 块并行请求 reasoner，
+     * 无论总题数多少都保证所有分块一波并发跑完，总耗时≈最慢一块（约 1~2 分钟），
+     * 而不是所有题打包一个请求串行等 3 分钟以上。
+     * 同时保留单题型难度锚定 + 禁令 + 跨板块分布，避免深度模式下难度"降档"回课本坐标系。
+     * 仅在深度模式 + 无阅读理解时使用。
+     */
+    public List<Question> generateMixedBatch(String topic, int difficulty,
+            int singleNum, int judgeNum, int fillNum, int multiNum, int shortNum, boolean deep) throws IOException {
+        int total = singleNum + judgeNum + fillNum + multiNum + shortNum;
+        if (total <= 0) return new ArrayList<>();
+
+        // ===== 1. 构建分块任务 =====
+        // 实测：网关对同一 key 的并发请求可能排队串行，分块过细反而更慢。
+        // 小批量(≤6)合并为一次调用：reasoner 只做一次推理规划、共享一次前缀处理，最快；
+        // 大批量才分 2/4 块并行（若网关串行则退化为顺序，但可降低输出 token 截断风险）。
+        int chunkCount;
+        if (total <= 6) {
+            chunkCount = 1;
+        } else if (total <= 14) {
+            chunkCount = 2;
+        } else {
+            chunkCount = DEEP_MAX_PARALLEL;
+        }
+        int chunkSize = (total + chunkCount - 1) / chunkCount;
+
+        int[] counts = {singleNum, judgeNum, fillNum, multiNum, shortNum};
+        List<int[]> remaining = new ArrayList<>();
+        for (int t = 1; t <= 5; t++) {
+            if (counts[t - 1] > 0) remaining.add(new int[]{t, counts[t - 1]});
+        }
+        List<List<int[]>> chunks = new ArrayList<>();
+        List<int[]> cur = new ArrayList<>();
+        int curTotal = 0;
+        for (int[] tc : remaining) {
+            int n = tc[1];
+            while (n > 0) {
+                int take = Math.min(n, chunkSize - curTotal);
+                cur.add(new int[]{tc[0], take});
+                curTotal += take;
+                n -= take;
+                if (curTotal == chunkSize) {
+                    chunks.add(cur);
+                    cur = new ArrayList<>();
+                    curTotal = 0;
+                }
+            }
+        }
+        if (!cur.isEmpty()) chunks.add(cur);
+
+        // ===== 2. 并行执行各分块（分块数 ≤ 4 = 并发上限，必然一波跑完） =====
+        if (chunks.size() == 1) {
+            List<Question> merged = callMixedChunkWithRetry(topic, difficulty, chunks.get(0), 0, 1, deep);
+            normalizeMixed(merged);
+            return selfVerify(merged, topic, deep);
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(chunks.size());
+        try {
+            List<CompletableFuture<List<Question>>> futures = new ArrayList<>();
+            for (int i = 0; i < chunks.size(); i++) {
+                final int chunkIndex = i;
+                final int chunkTotal = chunks.size();
+                futures.add(CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return callMixedChunkWithRetry(topic, difficulty, chunks.get(chunkIndex), chunkIndex, chunkTotal, deep);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }, pool));
+            }
+            List<Question> merged = new ArrayList<>();
+            try {
+                for (CompletableFuture<List<Question>> f : futures) {
+                    // 深度模式每块 = 快模型生成 + reasoner 验算两段调用，等待上限放宽到两倍
+                    long waitMs = deep ? DEEP_TIMEOUT_MS * 2L + 60000L : DEEP_TIMEOUT_MS + 60000L;
+                    merged.addAll(f.get(waitMs, TimeUnit.MILLISECONDS));
+                }
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException && cause.getCause() instanceof IOException) {
+                    throw (IOException) cause.getCause();
+                }
+                throw new IOException("AI 出题失败: " + (cause != null ? cause.getMessage() : ""), cause);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("AI 出题被中断", e);
+            } catch (java.util.concurrent.TimeoutException e) {
+                throw new IOException("AI 出题超时，请减少题目数量或改用普通模式重试", e);
+            }
+            normalizeMixed(merged);
+            return selfVerify(merged, topic, deep);
+        } finally {
+            pool.shutdown();
+            try { pool.awaitTermination(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        }
+    }
+
+    /** 合并后整理：重排 id、修正非法题型、按类型排序（单选→判断→填空→多选→解答） */
+    private void normalizeMixed(List<Question> list) {
+        int idCounter = 0;
+        for (Question q : list) {
+            q.setId(++idCounter);
+            if (q.getType() <= 0 || q.getType() > 5) {
+                q.setType(1); // 默认单选
+            }
+        }
+        list.sort((a, b) -> Integer.compare(a.getType(), b.getType()));
+    }
+
+    /**
+     * 单个分块请求：失败自动重试一次（深度模式偶发网络抖动/网关 500，重试可消除大部分偶发失败）。
+     * chunkIndex/chunkTotal 用于让并行分块错开子知识点，避免重复出题。
+     */
+    private List<Question> callMixedChunkWithRetry(String topic, int difficulty,
+            List<int[]> typeCounts, int chunkIndex, int chunkTotal, boolean deep) throws IOException {
+        try {
+            return callMixedChunk(topic, difficulty, typeCounts, chunkIndex, chunkTotal, deep);
+        } catch (IOException e) {
+            // 只对网络/超时类失败重试一次（稍作退避，避免网关限流时雪上加霜）
+            try { Thread.sleep(2500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            return callMixedChunk(topic, difficulty, typeCounts, chunkIndex, chunkTotal, deep);
+        }
+    }
+
+    /** 单个分块的一次 API 调用：构建混合题型 prompt → 请求 → 解析 */
+    private List<Question> callMixedChunk(String topic, int difficulty,
+            List<int[]> typeCounts, int chunkIndex, int chunkTotal, boolean deep) throws IOException {
+        JSONObject body = new JSONObject();
+        putGenModel(body, deep);
+        body.put("max_tokens", deep ? 32768 : maxTokens);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content", buildSystemPrompt());
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        String userContent = buildMixedUserPrompt(topic, difficulty, typeCounts, chunkIndex, chunkTotal);
+        if (deep) {
+            // 深度模式效率约束：砍掉重复验算的冗长思维链，但不放松正确性自检（每题仍验算一遍）
+            userContent += "\n【效率要求】推理过程要精炼高效：每题先规划再验算一遍即可，"
+                    + "严禁对同一题反复验算或推倒重来；把节省的时间用于保证正文 JSON 完整。";
+        }
+        userMsg.put("content", userContent);
+        messages.put(userMsg);
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", topic, deep ? DEEP_TIMEOUT_MS : timeoutMs);
+        String rawText = extractContent(responseBody);
+        return parseQuestions(rawText);
+    }
+
+    /** 混合题型 prompt：复用单题型的难度锚定 + 禁令 + 跨板块分布 */
+    private String buildMixedUserPrompt(String topic, int difficulty, List<int[]> typeCounts, int chunkIndex, int chunkTotal) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("关于「").append(topic).append("」，请生成以下题目：\n");
+        // 并行分块时错开子知识点，避免不同分块重复出题
+        if (chunkTotal > 1) {
+            sb.append("（本次共 ").append(chunkTotal).append(" 组并行出题，你负责第 ").append(chunkIndex + 1)
+              .append(" 组：请挑选与其他组明显不同的子知识点出题，按顺序轮换考点）\n");
+        }
+        int total = 0;
+        for (int[] tc : typeCounts) {
+            int t = tc[0], n = tc[1];
+            total += n;
+            if (t == 1)      sb.append("- ").append(n).append(" 道单选题（type=1，answer填A/B/C/D）\n");
+            else if (t == 2) sb.append("- ").append(n).append(" 道判断题（type=2，answer填T或F）\n");
+            else if (t == 3) sb.append("- ").append(n).append(" 道填空题（type=3，answer填答案文本）\n");
+            else if (t == 4) sb.append("- ").append(n).append(" 道多选题（type=4，answer填排序后的字母如ABC）\n");
+            else             sb.append("- ").append(n).append(" 道解答题（type=5，answer和referenceAnswer都填参考答案。解答题题干必须有完整已知条件和明确求解/证明目标，可含多个小问）\n");
+        }
+
+        String diffLabel = difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等";
+        String diffDesc  = difficultyDesc(topic, difficulty);
+        sb.append("难度：").append(diffLabel).append("（").append(diffDesc).append("）\n");
+
+        boolean isMath = isMathTopic(topic);
+        boolean kyMath = isKaoyanMath(topic);
+        // 考研数学铁律 + 套路题禁令（与 buildUserPrompt 保持一致）
+        if (kyMath) {
+            sb.append("【严禁以下套路题】\n")
+              .append("- 【考研数学铁律-极高优先级】严禁任何「本科期末考以下」难度的题！即使简单档也必须有变形/辨析/联动之一。\n")
+              .append("- 禁止出：2×2矩阵求逆、一步代公式求特征、直接算行列式/秩的送分题；sinx/x、(1+1/x)^x 等重要极限默写；\n")
+              .append("  y=x²求导、∫x dx 等套表题；P(X=1)=P(X=2)求λ；拉格朗日一步代入；掷骰子/查表等高中题。\n")
+              .append("- 单选题4个选项必须都是强干扰项，分别对应典型错误做法（符号错/漏条件/概念混淆/计算漏项）。\n");
+        } else if (isMath) {
+            sb.append("- 严禁过于基础的套公式题。\n");
+        }
+        sb.append(mathSanityGuard(isMath));
+        sb.append(csSanityGuard(isCS408(topic)));
+        sb.append(spreadInstruction(topic, total));
+
+        sb.append("只返回纯 JSON 数组，不要 Markdown 代码块。\n");
+        sb.append("每道题的 JSON 字段：type, title, optionA, optionB, optionC, optionD, answer, explanation, score\n");
+        sb.append("判断题的 optionA=T 正确，optionB=F 错误，optionC/D 留空。\n");
+        sb.append("填空题 optionA-D 留空，answer 填答案。\n");
+        sb.append("- 题目要覆盖不同子知识点，避免雷同。\n")
+          .append("- 严禁教科书中的经典例题及其数字变形。\n")
+          .append("本次唯一标识: ").append(Long.toHexString(System.nanoTime()));
+        return sb.toString();
+    }
+
+    /**
+     * 生成一篇英语阅读理解（短文 + 5 道单选题）
+     * 让 AI 返回结构化 JSON：{passage, questions[]}，短文只嵌在第一题的 title 中（【短文】形式），
+     * exam.jsp 据此在顶部只显示一次短文、逐题渲染 5 个问题（每题 4 个选项）。
+     */
+    public List<Question> generateReadingComprehension(String topic, int difficulty) throws IOException {
+        return generateReadingComprehension(topic, difficulty, false);
+    }
+
+    public List<Question> generateReadingComprehension(String topic, int difficulty, boolean deep) throws IOException {
+        JSONObject body = new JSONObject();
+        putGenModel(body, deep);
+        body.put("max_tokens", deep ? 8192 : 4096);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content",
+            "你是考研英语阅读理解出题专家。生成一篇完整的阅读理解，只返回严格 JSON 对象（不要 Markdown 代码块、不要数组）。\n"
+            + "格式：{\"title\":\"文章标题\",\"passage\":\"英文短文\",\"passageTranslation\":\"中文翻译\",\"vocabulary\":[{\"word\":\"...\",\"meaning\":\"...\"}],\"questions\":[{\"question\":\"问题\",\"optionA\":\"\",\"optionB\":\"\",\"optionC\":\"\",\"optionD\":\"\",\"answer\":\"A\",\"explanation\":\"解析\"}]}\n"
+            + "硬性要求：\n"
+            + "1. passage 是一篇完整英文短文，400~500 词（不得少于 400 词），分成 3~4 个自然段（段落之间用空行分隔），难度符合考研英语一。\n"
+            + "2. questions 数组必须恰好 5 个元素。\n"
+            + "3. 每题 4 个选项（optionA/B/C/D 全部非空），只有一个正确，answer 填 A/B/C/D 单个字母。\n"
+            + "4. 题型覆盖：主旨题、细节题、推理题、词义猜测题、作者态度题。\n"
+            + "5. explanation 写该题解析（50~100 字），必须用中文为主、可中英结合（保留关键英文词句），说明正确选项依据和干扰项错误原因，严禁只写英文解析。\n"
+            + "6. 题目必须基于短文内容，选项有区分度、无歧义。\n"
+            + "7. passage、question、optionA-D 用英文；explanation 用中文（可中英结合）。\n"
+            + "8. passageTranslation 必须是 passage 的完整中文翻译，通顺、忠实原文，尽量做到「一句英文对应一句中文」、句子顺序一一对应，便于逐句对照阅读。\n"
+            + "9. 文章主题要多样、避免套路：严禁总是写人工智能/AI/科技主题；可从教育、社会、环境、文化、经济、健康、历史、心理、法律等考研常考话题中选一个具体且有区分度的题目。\n"
+            + "10. title 是文章的一个简短英文标题（8~15 个单词），概括文章主旨。\n"
+            + "11. vocabulary 是文中 8~15 个较难或关键的生词/词组，word 必须是原文中实际出现的原形（不得自行变形或虚构），meaning 是该词在文中的简短中文释义（2~4 字）。");
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "请生成一篇考研英语阅读理解（短文 + 5 道单选题）。"
+            + "文章主题自选一个考研常见话题，注意要多样、避免总是人工智能/科技类：可从教育、社会、环境、文化、经济、健康、历史、心理、法律等话题中选一个具体的。"
+            + "难度：" + (difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等") + "。"
+            + "只返回 JSON 对象。唯一标识：" + Long.toHexString(System.nanoTime()));
+        messages.put(userMsg);
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", "阅读理解:" + topic, deep ? DEEP_TIMEOUT_MS : timeoutMs);
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+
+        JSONObject root = new JSONObject(jsonStr);
+        String passage = root.getString("passage");
+        String passageTranslation = root.optString("passageTranslation", "").trim();
+        String passageTitle = root.optString("title", "").trim();
+        JSONArray vocabArr = root.optJSONArray("vocabulary");
+        String vocabularyJson = (vocabArr != null && vocabArr.length() > 0) ? vocabArr.toString() : "";
+        JSONArray questions = root.getJSONArray("questions");
+
+        List<Question> result = new ArrayList<>();
+        for (int i = 0; i < questions.length(); i++) {
+            JSONObject qj = questions.getJSONObject(i);
+            String qText = qj.optString("question", "").trim();
+            String optA = qj.optString("optionA", "").trim();
+            String optB = qj.optString("optionB", "").trim();
+            String optC = qj.optString("optionC", "").trim();
+            String optD = qj.optString("optionD", "").trim();
+            // 题干或任一选项缺失则跳过该题
+            if (qText.isEmpty() || optA.isEmpty() || optB.isEmpty() || optC.isEmpty() || optD.isEmpty()) {
+                continue;
+            }
+            // 选项去重：任意两项内容相同 → 歧义，丢弃
+            if (hasDuplicateOption(optA, optB, optC, optD)) {
+                continue;
+            }
+            // 答案必须是单个 A-D 字母，否则丢弃
+            String ans = singleChoiceLetter(qj.optString("answer", ""));
+            if (ans == null) {
+                continue;
+            }
+            Question q = new Question();
+            q.setType(1);
+            // 短文只嵌在第一题 title 中，后续题目直接放题干
+            q.setTitle(i == 0 ? "【" + passage + "】" + qText : qText);
+            q.setOptionA(optA);
+            q.setOptionB(optB);
+            q.setOptionC(optC);
+            q.setOptionD(optD);
+            q.setAnswer(ans);
+            q.setExplanation(qj.optString("explanation", ""));
+            q.setScore(5);
+            q.setCategory("英语阅读理解");
+            q.setPassageTranslation(i == 0 ? passageTranslation : "");
+            q.setPassageTitle(i == 0 ? passageTitle : "");
+            q.setPassageVocabulary(i == 0 ? vocabularyJson : "");
+            result.add(q);
+        }
+        if (result.isEmpty()) {
+            throw new IOException("AI 未能生成有效的阅读理解题目，请重试");
+        }
+        return result;
     }
 
     /**
@@ -358,9 +812,8 @@ public class AIService {
         }
 
         JSONObject body = new JSONObject();
-        body.put("model", model);
+        putGenModel(body, false);
         body.put("max_tokens", 3072);
-        body.put("temperature", temperature);
 
         JSONArray messages = new JSONArray();
 
@@ -411,6 +864,8 @@ public class AIService {
                 throw new IOException("AI 生成题目解析失败: " + e.getMessage(), e);
             }
         }
+        // 质检：对单选/判断/多选做语义复查（答案冲突/多答案/歧义）
+        result = selfVerify(result, topic, false);
         if (result.isEmpty()) {
             throw new IOException("AI 未能生成任何题目，请重试");
         }
@@ -434,7 +889,7 @@ public class AIService {
         StringBuilder sb = new StringBuilder();
         sb.append("请根据以下教案内容生成题目。\n");
         if (topic != null && !topic.trim().isEmpty()) {
-            sb.append("重点围绕主题：「").append(topic).append("」。\n");
+            sb.append("必须严格围绕主题：「").append(topic).append("」出题，题目的考点必须属于该主题，禁止自行更换为其他考点或章节。\n");
         } else {
             sb.append("请自动识别教案中的核心知识点并据此出题。\n");
         }
@@ -466,9 +921,8 @@ public class AIService {
             materialText = materialText.substring(0, MAX_CHARS) + "\n...(内容已截断)";
         }
         JSONObject body = new JSONObject();
-        body.put("model", model);
+        putGenModel(body, false);
         body.put("max_tokens", maxTokens);
-        body.put("temperature", temperature);
         JSONArray messages = new JSONArray();
         JSONObject sysMsg = new JSONObject();
         sysMsg.put("role", "system");
@@ -481,7 +935,7 @@ public class AIService {
         body.put("messages", messages);
         String responseBody = httpPostWithLog(apiUrl, body.toString(), "grade", "简答批改");
         String rawText = extractContent(responseBody);
-        return parseQuestions(rawText);
+        return selfVerify(parseQuestions(rawText), topic, false);
     }
 
     /**
@@ -629,9 +1083,8 @@ public class AIService {
         }
 
         JSONObject body2 = new JSONObject();
-        body2.put("model", model);
+        putGenModel(body2, false);
         body2.put("max_tokens", maxTokens);
-        body2.put("temperature", temperature);
         JSONArray msgs2 = new JSONArray();
         JSONObject sys2 = new JSONObject();
         sys2.put("role", "system");
@@ -646,7 +1099,7 @@ public class AIService {
         String resp2 = httpPostWithLog(apiUrl, body2.toString(), "generate", "仿卷出题");
         String raw2 = extractContent(resp2);
         try {
-            List<Question> parsed = parseQuestions(raw2);
+            List<Question> parsed = selfVerify(parseQuestions(raw2), null, false);
             int before = allQuestions.length();
             int added = 0;
             for (Question q : parsed) {
@@ -789,14 +1242,17 @@ public class AIService {
      * @return 题目列表
      */
     public List<Question> generateShortAnswer(String topic, int difficulty, int count) throws IOException {
+        return generateShortAnswer(topic, difficulty, count, false);
+    }
+
+    public List<Question> generateShortAnswer(String topic, int difficulty, int count, boolean deep) throws IOException {
         if (count <= 0) {
             return new ArrayList<>();
         }
 
         JSONObject body = new JSONObject();
-        body.put("model", model);
-        body.put("max_tokens", maxTokens);
-        body.put("temperature", temperature);
+        putGenModel(body, deep);
+        body.put("max_tokens", deep ? 32768 : maxTokens);
 
         JSONArray messages = new JSONArray();
 
@@ -807,14 +1263,20 @@ public class AIService {
 
         JSONObject userMsg = new JSONObject();
         userMsg.put("role", "user");
-        userMsg.put("content", buildShortAnswerUserPrompt(topic, difficulty, count));
+        String saContent = buildShortAnswerUserPrompt(topic, difficulty, count);
+        if (deep) {
+            saContent += "\n【效率要求】推理过程要精炼高效：每题规划并验算一遍即可，严禁反复验算；保证正文 JSON 完整。";
+        }
+        userMsg.put("content", saContent);
         messages.put(userMsg);
 
         body.put("messages", messages);
 
-        String responseBody = httpPostWithLog(apiUrl, body.toString(), "grade", "简答批改");
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", topic, deep ? DEEP_TIMEOUT_MS : timeoutMs);
         String rawText = extractContent(responseBody);
-        return parseQuestions(rawText);
+        List<Question> list = parseQuestions(rawText);
+        while (list.size() > count) list.remove(list.size() - 1);
+        return list;
     }
 
     /**
@@ -828,9 +1290,8 @@ public class AIService {
             materialText = materialText.substring(0, MAX_CHARS) + "\n...(内容已截断)";
         }
         JSONObject body = new JSONObject();
-        body.put("model", model);
+        putGenModel(body, false);
         body.put("max_tokens", maxTokens);
-        body.put("temperature", temperature);
 
         JSONArray messages = new JSONArray();
         JSONObject sysMsg = new JSONObject();
@@ -848,7 +1309,7 @@ public class AIService {
         userMsg.put("role", "user");
         userMsg.put("content", "生成 " + count + " 道简答题。"
             + "难度：" + (difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等") + "。"
-            + (topic != null && !topic.trim().isEmpty() ? "围绕主题：「" + topic + "」。\n" : "")
+            + (topic != null && !topic.trim().isEmpty() ? "必须严格围绕主题：「" + topic + "」出题，考点不得偏离。\n" : "")
             + "\n【教案内容】\n" + materialText
             + "\n\n只返回 JSON 数组。唯一标识: " + Long.toHexString(System.nanoTime()));
         messages.put(userMsg);
@@ -857,6 +1318,241 @@ public class AIService {
         String responseBody = httpPostWithLog(apiUrl, body.toString(), "grade", "简答批改");
         String rawText = extractContent(responseBody);
         return parseQuestions(rawText);
+    }
+
+    /**
+     * 生成编程题（type=6）
+     * @param topic      主题/知识点
+     * @param difficulty 难度: 1-简单, 2-中等, 3-困难
+     * @param language   编程语言: java / python / cpp
+     * @param count      数量
+     * @return 题目列表
+     */
+    public List<Question> generateProgramming(String topic, int difficulty, String language, int count) throws IOException {
+        return generateProgramming(topic, difficulty, language, count, -1);
+    }
+
+    /**
+     * 生成编程题。
+     * @param mode -1=混合（完整编程题 + 函数题），0=只生成完整编程题，1=只生成函数题
+     */
+    public List<Question> generateProgramming(String topic, int difficulty, String language, int count, int mode) throws IOException {
+        if (count <= 0) {
+            return new ArrayList<>();
+        }
+        String lang = normalizeProgrammingLang(language);
+
+        JSONObject body = new JSONObject();
+        putGenModel(body, false);
+        body.put("max_tokens", 8192);
+
+        JSONArray messages = new JSONArray();
+
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content", buildProgrammingSystemPrompt());
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", buildProgrammingUserPrompt(topic, difficulty, lang, count, mode));
+        messages.put(userMsg);
+
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "generate", "编程题:" + topic);
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+
+        List<Question> result = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(jsonStr);
+            for (int i = 0; i < arr.length(); i++) {
+                Question q = buildProgrammingQuestion(arr.getJSONObject(i), lang);
+                if (q != null) result.add(q);
+            }
+        } catch (Exception e) {
+            // 回退：AI 可能返回 {questions:[...]} 包裹对象
+            try {
+                JSONObject root = new JSONObject(jsonStr);
+                JSONArray arr = root.optJSONArray("questions");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        Question q = buildProgrammingQuestion(arr.getJSONObject(i), lang);
+                        if (q != null) result.add(q);
+                    }
+                }
+            } catch (Exception ignored) { /* 交给下方空判断 */ }
+        }
+        if (result.isEmpty()) {
+            throw new IOException("AI 未能生成有效的编程题，请重试");
+        }
+        // 裁剪：AI 可能多返回（如把「完整题/函数题」各出了一道），严格不超过请求数量
+        while (result.size() > count) {
+            result.remove(result.size() - 1);
+        }
+        return result;
+    }
+
+    /** 从 JSONObject 构建单个编程题 Question */
+    private Question buildProgrammingQuestion(JSONObject qj, String defaultLang) {
+        if (!qj.has("title")) return null;
+        String title = qj.optString("title", "").trim();
+        if (title.isEmpty()) return null;
+
+        // testCases 可能被 AI 返回为数组或已序列化字符串，统一存为 JSON 字符串
+        String testCases = "";
+        Object tcObj = qj.opt("testCases");
+        if (tcObj instanceof JSONArray) {
+            testCases = ((JSONArray) tcObj).toString();
+        } else if (tcObj != null) {
+            testCases = tcObj.toString();
+        }
+
+        // 语言：AI 可能返回 language 字段（语言锁定时必须与 starterCode 一致），否则用默认
+        String lang = normalizeProgrammingLang(qj.optString("language", defaultLang));
+
+        Question q = new Question();
+        q.setType(6);
+        q.setTitle(title);
+        q.setOptionA("");
+        q.setOptionB("");
+        q.setOptionC("");
+        q.setOptionD("");
+        q.setAnswer(""); // 编程题无标准答案，判题走编译运行
+        q.setExplanation(qj.optString("explanation", ""));
+        q.setScore(qj.optInt("score", 10));
+        q.setLanguage(lang);
+        q.setLanguages(parseLanguages(qj));
+        q.setStarterCode(qj.optString("starterCode", ""));
+        q.setTestCases(testCases);
+        q.setReferenceCode(qj.optString("referenceCode", ""));
+        q.setTimeLimitMs(qj.optInt("timeLimitMs", 2000));
+        q.setMemoryLimitMb(qj.optInt("memoryLimitMb", 256));
+        q.setProgramMode(qj.optInt("mode", 0));
+        q.setCategory("编程题");
+        return q;
+    }
+
+    /** 从 AI 返回 JSON 中解析允许语言列表（数组或逗号分隔字符串），返回逗号分隔串；空返回 "" */
+    private String parseLanguages(JSONObject qj) {
+        Object obj = qj.opt("languages");
+        if (obj instanceof JSONArray) {
+            JSONArray arr = (JSONArray) obj;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < arr.length(); i++) {
+                String s = String.valueOf(arr.opt(i)).trim();
+                if (!s.isEmpty()) {
+                    if (sb.length() > 0) sb.append(",");
+                    sb.append(s);
+                }
+            }
+            return sb.toString();
+        } else if (obj != null) {
+            return obj.toString().trim();
+        }
+        return "";
+    }
+
+    /** 规范化编程语言标识 */
+    private String normalizeProgrammingLang(String language) {
+        if (language == null) return "java";
+        String l = language.trim().toLowerCase();
+        if (l.equals("java")) return "java";
+        if (l.equals("python") || l.equals("py") || l.equals("python3")) return "python";
+        if (l.equals("c")) return "c";
+        if (l.equals("cpp") || l.equals("c++") || l.equals("cplusplus")) return "cpp";
+        return "java";
+    }
+
+    /** 编程题系统提示词 */
+    private String buildProgrammingSystemPrompt() {
+        return "你是一个专业的编程出题与判题助手。请根据用户给定的主题和编程语言，生成可在线判题（OJ）的编程题。\n"
+                + "\n"
+                + "【输出格式】\n"
+                + "你必须且只能返回一个纯 JSON 数组，不要包含任何说明文字、Markdown 标记或代码块。\n"
+                + "第一个字符必须是 [，最后一个字符必须是 ]。\n"
+                + "\n"
+                + "【JSON 结构（编程题 type=6）】\n"
+                + "数组中每个元素是一个编程题对象，字段如下：\n"
+                + "  type          : 整数，固定填 6\n"
+                + "  title         : 字符串，完整题目，必须严格按以下固定结构组织，每段都不能省略：\n"
+                + "                    【题目描述】题目背景、已知条件与求解目标\n"
+                + "                    【函数接口定义】仅函数题（mode=1）需要，紧跟【题目描述】之后：明确给出函数名、参数（名字与类型）与返回类型，如 Python 写「def MaxProduct2( array , m )」、C 写「int MaxProduct2(int* array, int m)」、Java 写「int maxProduct2(int[] array, int m)」，必须与 starterCode 里的函数签名完全一致\n"
+                + "                    【裁判测试程序样例】仅函数题（mode=1）需要：给出调用该函数的 main 驱动样例（读输入→调用函数→打印输出），与 starterCode 里的 main 驱动保持一致\n"
+                + "                    【输入格式】输入格式说明\n"
+                + "                    【输出格式】输出格式说明\n"
+                + "                    【样例输入】样例输入内容\n"
+                + "                    【样例输出】样例输出内容\n"
+                + "                    【代码长度限制】如「16 KB」\n"
+                + "                    【时间限制】与 timeLimitMs 字段一致（如 400 ms）\n"
+                + "                    【内存限制】与 memoryLimitMb 字段一致（如 64 MB）\n"
+                + "                  严禁 title 只写一个题目名称（如“宝石收集者”）而省略描述、格式与样例。\n"
+                + "  optionA-D     : 字符串，编程题不用，填 \"\"\n"
+                + "  answer        : 字符串，编程题不用，填 \"\"\n"
+                + "  language      : 字符串，填 starterCode/referenceCode 实际使用的语言\n"
+                + "  languages     : 数组，允许作答的编程语言代码（java/python/c/cpp 的子集）。绝大多数算法题填 [\"java\",\"python\",\"c\",\"cpp\"]；仅当题目明确依赖某种语言特性（如“用 Python 的列表推导式实现”）时才填单元素数组，如 [\"python\"]\n"
+                + "  starterCode   : 字符串，初始代码模板（规则见下方【框架与函数题要求】）\n"
+                + "  testCases     : 数组，3~5 个测试用例，每个元素 {\"input\":\"...\",\"output\":\"...\",\"score\":n}，各用例 score 之和必须等于该题 score\n"
+                + "  referenceCode : 字符串，参考实现，必须能通过全部 testCases\n"
+                + "  explanation   : 字符串，解题思路（60~200字，中文）\n"
+                + "  score         : 整数，默认 10\n"
+                + "  timeLimitMs   : 整数，默认 2000\n"
+                + "  memoryLimitMb : 整数，默认 256\n"
+                + "  mode          : 整数，编程题子类型：0=完整编程题（写完整程序），1=函数题（补全函数体）。一次生成多道时要两种类型都覆盖，不要全是一种。\n"
+                + "\n"
+                + "【语言骨架硬性要求】\n"
+                + "- Java：文件名 Main.java，必须用 public class Main（不要 package 声明），main 方法从标准输入读取（Scanner 或 BufferedReader），输出到标准输出。\n"
+                + "- Python：直接读 stdin（input() 或 sys.stdin），print 输出到 stdout。\n"
+                + "- C++：必须 #include <bits/stdc++.h>，用 int main()，从标准输入读取（cin 或 scanf），输出到标准输出（cout 或 printf）。\n"
+                + "- C：必须 #include <stdio.h>（必要时可加 <stdlib.h>、<string.h>），用 int main()，从标准输入读取（scanf），输出到标准输出（printf）。\n"
+                + "- 若 languages 是单元素数组（语言锁定），则 language 字段与 starterCode/referenceCode 必须使用该语言；若 languages 是多语言，language 用 java。\n"
+                + "\n"
+                + "【框架与函数题要求】\n"
+                + "- 框架不强制每次都给：编程题（mode=0）的 starterCode 有时给空字符串（让学生从零写完整程序），有时给一个只含输入读取的最小 main 骨架；不要每道题都塞满框架。\n"
+                + "- 函数题（mode=1）：title 必须包含【函数接口定义】段，把函数名、参数（名字与类型）、返回类型讲清楚（例如「函数接口定义：def MaxProduct2( array , m )」），让只看题目就知道要写哪个函数、签名是什么。\n"
+                + "- 函数题（mode=1）：starterCode 是「补全函数体」框架——完整写好 import、函数签名（带参数与返回类型，且与【函数接口定义】完全一致）、以及一个已写好的 main 驱动（读输入→调用函数→打印输出，且与 title 里的【裁判测试程序样例】一致）。函数体内只放一行占位标记 \"__FUNCTION_BODY__\"（该行要带正确缩进，如 Python 的 \"    __FUNCTION_BODY__\"），表示学生补全的位置。学生只写函数体，import 与 main 由系统在运行时自动补全。\n"
+                + "- 函数题（mode=1）必须语言锁定：languages 填单元素数组（如 [\"python\"]），language 字段与 starterCode/referenceCode 使用同一种语言，不要用多语言。\n"
+                + "- 无论何种 mode，starterCode 严禁给出核心算法实现；referenceCode 是完整可运行解（能通过全部 testCases），严禁与 starterCode 完全相同。\n"
+                + "\n"
+                + "【测试用例要求】\n"
+                + "- 3~5 个用例，必须覆盖：普通情况、边界情况（最小值/最大值/空/0）、特殊情况。\n"
+                + "- 各用例 output 严禁完全相同：每个用例必须考察不同方面、输出应各不相同，避免学生靠写死输出蒙混过关。\n"
+                + "- 至少包含 1 个边界用例（0/空输入/单元素/负数）和 1 个易溢出或大数据量用例（大数相加/相乘、n 取最大范围等），用于\"故意找茬\"。\n"
+                + "- output 每条用例要精确匹配 referenceCode 的实际输出（末尾无多余空格、无多余换行）。\n"
+                + "- 每个用例的 score 之和必须等于该题 score。\n"
+                + "\n"
+                + "【严禁事项】\n"
+                + "- 严禁在 JSON 之外的任何地方添加文字\n"
+                + "- 严禁返回对象格式（{...}），必须是数组格式（[...]）\n"
+                + "- 严禁 title 只写题目名称而没有【题目描述】【输入格式】【输出格式】【样例输入】【样例输出】\n"
+                + "- 严禁 starterCode 给出完整答案或核心算法实现（必须留 TODO 让学生补全）\n"
+                + "- 严禁 referenceCode 与 starterCode 完全相同（starterCode 必须留出需要学生补全的部分）\n"
+                + "- 严禁输出与 testCases 期望不符的 referenceCode\n";
+    }
+
+    /** 编程题用户提示词 */
+    private String buildProgrammingUserPrompt(String topic, int difficulty, String lang, int count, int mode) {
+        String diffLabel = difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等";
+        String nonce = Long.toHexString(System.nanoTime());
+        String l = (lang == null || lang.trim().isEmpty()) ? "java" : lang;
+        StringBuilder sb = new StringBuilder();
+        sb.append("请生成恰好 ").append(count).append(" 道关于「").append(topic).append("」的编程题（type=6），不要多也不要少。\n");
+        sb.append("编程语言：").append(l).append("，language 字段填 \"").append(l).append("\"。\n");
+        sb.append("难度：").append(diffLabel).append("。\n");
+        sb.append("题目要覆盖该主题的不同方面，避免雷同，侧重考察算法思维与编码实现能力。\n");
+        if (mode == 0) {
+            sb.append("本题只生成「完整编程题」：每道 mode=0，学生写完整程序（含 main 入口），starterCode 有时给空字符串、有时给最小 main 骨架，languages 填 [\"java\",\"python\",\"c\",\"cpp\"]。\n");
+        } else if (mode == 1) {
+            sb.append("本题只生成「函数题」：每道 mode=1，学生只补全函数体，starterCode 必须用 __FUNCTION_BODY__ 标记函数体位置；必须语言锁定，languages 填 [\"").append(l).append("\"]。\n");
+            sb.append("每道题的 title 必须包含【函数接口定义】段（明确函数名、参数与返回类型，如「def MaxProduct2( array , m )」）和【裁判测试程序样例】段（给出调用该函数的 main 驱动），且与 starterCode 里的函数签名、main 驱动完全一致。\n");
+            sb.append("每道题 title 末尾还要带【代码长度限制】【时间限制】【内存限制】三段，时间/内存分别与 timeLimitMs、memoryLimitMb 字段一致。\n");
+        } else {
+            sb.append("请混合出「完整编程题（mode=0）」和「函数题（mode=1，补全函数体）」两类，不要全是同一类。\n");
+        }
+        sb.append("只返回纯 JSON 数组。\n");
+        sb.append("唯一标识：").append(nonce).append("。请确保生成的题目与你以往出过的完全不同。");
+        return sb.toString();
     }
 
     /**
@@ -919,6 +1615,80 @@ public class AIService {
     }
 
     /**
+     * AI 严格判题：编程题提交后对代码做"找茬式"审查。
+     * 重点排查本地固定用例覆盖不到的隐患：边界值、整数溢出、除零、空输入、
+     * 负数、极大输入、off-by-one、数组越界、特殊情况等。
+     *
+     * @param question   编程题（含题目、参考代码、分值）
+     * @param userAnswer 学生提交的代码
+     * @param language   学生作答使用的语言（java/python/c/cpp）
+     * @return JSON: {correct: boolean, score: int, judgment: string}
+     */
+    public String judgeProgramming(Question question, String userAnswer, String language) throws IOException {
+        if (userAnswer == null || userAnswer.trim().isEmpty()) {
+            return "{\"correct\":false,\"score\":0,\"judgment\":\"未作答\"}";
+        }
+
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 768);
+
+        JSONArray messages = new JSONArray();
+
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content", "你是一个严格的 OJ 判题老师，负责对学生的编程代码做\"找茬式\"审查。\n"
+                + "学生代码可能已经通过题目给出的样例或常规用例，但你必须主动寻找隐藏缺陷，不能因为样例通过就放水。\n"
+                + "\n"
+                + "审查重点（故意找茬）：\n"
+                + "1. 边界值：0、空输入、空字符串、空数组、单元素、负数、最小/最大值\n"
+                + "2. 整数溢出：大数相加/相乘、阶乘、斐波那契、累加等可能超出 int/long 范围\n"
+                + "3. 除零、对零取模\n"
+                + "4. off-by-one：循环边界、数组索引 ±1、length 与 length-1 混淆\n"
+                + "5. 特殊情况：重复元素、极端输入规模、超时风险、输入格式处理（多空格/换行）\n"
+                + "\n"
+                + "评分规则：\n"
+                + "- 代码逻辑正确且无明显隐患 → correct=true，score 给满分\n"
+                + "- 存在边界/溢出/特殊情况隐患但常规输入能过 → correct=false，按严重程度扣分\n"
+                + "- 存在会导致判题错误（WA/RE）的确定 bug → correct=false，score 给低分或 0\n"
+                + "\n"
+                + "返回严格的 JSON 格式，不要其他内容：\n"
+                + "{\"correct\": true/false, \"score\": 0-该题分值, \"judgment\": \"简短评语，指出发现的具体问题（若无问题则说明通过）\"}");
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "题目：\n" + question.getTitle() + "\n"
+                + "\n参考代码：\n" + (question.getReferenceCode() != null ? question.getReferenceCode() : "") + "\n"
+                + "该题分值：" + question.getScore() + "\n"
+                + "学生作答语言：" + (language != null ? language : "未知") + "\n"
+                + "学生代码：\n" + userAnswer.trim() + "\n"
+                + "\n请严格审查并返回 JSON。");
+        messages.put(userMsg);
+
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "grade", "编程严格判题");
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+
+        try {
+            new JSONObject(jsonStr);
+            return jsonStr;
+        } catch (Exception e) {
+            try {
+                String repaired = repairJSON(jsonStr);
+                new JSONObject(repaired);
+                return repaired;
+            } catch (Exception e2) {
+                // 复查失败：返回中性结果（correct=true 满分），由调用方沿用本地判题结果
+                return "{\"correct\":true,\"score\":" + question.getScore()
+                        + ",\"judgment\":\"AI 复查异常，已采用本地判题结果\"}";
+            }
+        }
+    }
+
+    /**
      * 根据用户填写的考研专业，让 AI 推荐需要备考的科目和知识点
      * @param major 用户填写的专业名称（如"计算机科学与技术 408"、"金融学"）
      * @return JSON: {"subjects":[{"name":"数据结构","icon":"🌲","points":["线性表","栈与队列",...]}, ...]}
@@ -976,6 +1746,156 @@ public class AIService {
             return new JSONObject(jsonStr);
         } catch (Exception e) {
             throw new IOException("AI 科目推荐解析失败: " + e.getMessage() + "\n原始返回: " + rawText.substring(0, Math.min(200, rawText.length())));
+        }
+    }
+
+    /**
+     * AI 估算目标院校的择校情报：历年复试线、历年复录比、复试人数、年薪、校园风光
+     * @param school 目标院校
+     * @param major  目标专业
+     * @return JSON: {"scoreLines":[{"year":..,"score":..}],"ratioLines":[{"year":..,"ratio":..}],
+     *                 "reexamCount":..,"salaryWan":..,"scene":"..","note":".."}
+     */
+    public JSONObject suggestSchoolProfile(String school, String major) throws IOException {
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 1024);
+        body.put("temperature", 0.3);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content",
+            "你是考研择校数据助手。根据目标院校和专业，给出择校情报（均为 AI 估算，供参考）。\n"
+            + "规则：\n"
+            + "1. scoreLines 给近 4 年该专业考研复试线（初试总分整数），按年份升序；年份用考研届年份（如 2023 表示 23考研，2026 表示 26考研）。\n"
+            + "2. ratioLines 给近 4 年复录比（复试人数÷拟录取人数，保留 1 位小数，如 1.4），年份与 scoreLines 对齐。\n"
+            + "3. reexamCount 给最近一年该专业一志愿进入复试的大致人数（整数）。\n"
+            + "4. salaryWan 给研究生毕业平均年薪（万元/年，整数）。\n"
+            + "5. scene 从 gate|library|teaching|sakura|night 选一个最贴合该校气质。\n"
+            + "6. note 简短说明，并注明\"AI 估算/仅供参考，以官方为准\"。\n"
+            + "若专业不明确，给出相近专业合理估算并在 note 说明。\n"
+            + "返回严格 JSON（不要 Markdown）：\n"
+            + "{\"scoreLines\":[{\"year\":2023,\"score\":300},{\"year\":2024,\"score\":295},{\"year\":2025,\"score\":295},{\"year\":2026,\"score\":325}],\"ratioLines\":[{\"year\":2023,\"ratio\":1.3},{\"year\":2024,\"ratio\":1.4},{\"year\":2025,\"ratio\":1.4},{\"year\":2026,\"ratio\":1.5}],\"reexamCount\":200,\"salaryWan\":25,\"scene\":\"gate\",\"note\":\"AI 估算/仅供参考\"}");
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "目标院校：" + (school == null ? "" : school)
+                + "，目标专业：" + (major == null ? "" : major));
+        messages.put(userMsg);
+
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "analyze", "择校情报:" + school);
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+        return new JSONObject(jsonStr);
+    }
+
+    /**
+     * AI 列出目标院校的考研招生专业
+     * @param school 目标院校
+     * @return JSON 数组：专业名称列表（中文）
+     */
+    public JSONArray suggestMajorsForSchool(String school) throws IOException {
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 512);
+        body.put("temperature", 0.3);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content",
+            "你是考研择校助手。列出指定院校考研招生的主要专业（含学术型与专业型热门专业）。\n"
+            + "规则：\n"
+            + "1. 列出 8~15 个该校最有代表性的考研招生专业名称。\n"
+            + "2. 只返回一个 JSON 数组，每个元素是专业名称字符串（中文）。\n"
+            + "3. 不要 Markdown、不要解释文字。\n"
+            + "例如：[\"计算机科学与技术\",\"软件工程\",\"电子信息\",\"金融学\",\"会计学\"]");
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "院校：" + (school == null ? "" : school));
+        messages.put(userMsg);
+
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "analyze", "专业列表:" + school);
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+        return new JSONArray(jsonStr);
+    }
+
+    /**
+     * AI 生成考研分阶段备考规划
+     * @return JSON: {"title":"...","phases":[{"name":"基础期","start":"2026-08-24","end":"2026-09-30",
+     *         "dailyQuota":{"高等数学":15,"英语一":10}}, ...], "note":"..."}
+     */
+    public JSONObject generateStudyPlan(String major, String school, String targetDate,
+                                        long daysRemaining, int dailyMinutes,
+                                        List<String> subjects, List<String> weakCategories,
+                                        Map<String, Integer> progressByName) throws IOException {
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 2048);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content",
+            "你是考研备考规划专家。根据用户信息制定分阶段每日刷题计划。\n"
+            + "规则：\n"
+            + "1. 按剩余天数切成3-4个阶段（如基础期、强化期、冲刺期、模考期），用日期区间表示（start/end，格式 yyyy-MM-dd）。\n"
+            + "2. 每个阶段给出 dailyQuota：键必须是用户提供的科目名，值是每科每天建议刷题数量（8-25题之间）。\n"
+            + "3. 弱项科目（如果提供了）每天配额适当增加。\n"
+            + "4. 根据用户提供的各科当前进度调整配额：进度低的科目每天配额更高，进度高的科目适当降低。\n"
+            + "5. 每天总刷题量应匹配用户每日可投入时间（约3分钟/题）。\n"
+            + "返回严格JSON格式（不要Markdown）：\n"
+            + "{\"title\":\"计划标题\",\"phases\":[\n"
+            + "  {\"name\":\"基础期\",\"start\":\"2026-08-24\",\"end\":\"2026-09-30\",\"dailyQuota\":{\"科目名\":题数}},\n"
+            + "  ...\n"
+            + "], \"note\":\"简短说明\"}");
+        messages.put(sysMsg);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("我要考研，专业：").append(major == null ? "" : major);
+        if (school != null && !school.trim().isEmpty()) sb.append("，报考院校：").append(school.trim());
+        sb.append("。考试日期：").append(targetDate == null || targetDate.isEmpty() ? "未定" : targetDate);
+        sb.append("，剩余约").append(daysRemaining).append("天，每日可投入约").append(dailyMinutes).append("分钟。");
+        if (subjects != null && !subjects.isEmpty()) {
+            sb.append("备考科目：").append(String.join("、", subjects)).append("。");
+        }
+        if (progressByName != null && !progressByName.isEmpty()) {
+            StringBuilder pb = new StringBuilder();
+            for (Map.Entry<String, Integer> e : progressByName.entrySet()) {
+                if (pb.length() > 0) pb.append("、");
+                pb.append(e.getKey()).append(" 已复习 ").append(e.getValue()).append("%");
+            }
+            sb.append("各科当前进度：").append(pb).append("。");
+        }
+        if (weakCategories != null && !weakCategories.isEmpty()) {
+            sb.append("薄弱科目：").append(String.join("、", weakCategories)).append("。");
+        }
+        sb.append("请制定分阶段每日刷题计划。");
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", sb.toString());
+        messages.put(userMsg);
+
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "analyze", "考研规划:" + major);
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+
+        try {
+            return new JSONObject(jsonStr);
+        } catch (Exception e) {
+            throw new IOException("AI 规划生成解析失败: " + e.getMessage());
         }
     }
 
@@ -1054,7 +1974,24 @@ public class AIService {
                 if (choices.length() > 0) {
                     JSONObject choice = choices.getJSONObject(0);
                     if (choice.has("message")) {
-                        return choice.getJSONObject("message").getString("content");
+                        JSONObject msg = choice.getJSONObject("message");
+                        // deepseek-reasoner 的 content 可能为 JSON null，需容错处理
+                        String content = "";
+                        if (msg.has("content") && !msg.isNull("content")) {
+                            content = msg.getString("content").trim();
+                        }
+                        if (!content.isEmpty()) {
+                            return content;
+                        }
+                        // 关键修复：content 为空时严禁回退返回 reasoning_content（思维链）——
+                        // 那是推理文本不是 JSON，拿去解析只会产出 {π/2} 这类碎片并报"格式异常"。
+                        // 这里直接抛可重试错误：token 预算被推理耗尽 / 网关截断，重试大多能恢复。
+                        if (msg.has("reasoning_content") && !msg.isNull("reasoning_content")) {
+                            String reasoning = msg.getString("reasoning_content");
+                            throw new IOException("AI 正文为空、仅返回推理文本（长度 "
+                                    + reasoning.length() + " 字符），通常是输出 token 预算被推理耗尽或网关截断");
+                        }
+                        throw new IOException("AI 返回了空内容（content 和 reasoning_content 均为空），可能 token 不足或触发内容过滤");
                     }
                     if (choice.has("text")) {
                         return choice.getString("text");
@@ -1094,8 +2031,8 @@ public class AIService {
     private List<Question> parseQuestions(String rawText) throws IOException {
         String jsonStr = extractJSON(rawText);
 
-        // 保存截断后的内容用于错误日志
-        String preview = jsonStr.length() > 500 ? jsonStr.substring(0, 500) + "..." : jsonStr;
+        // 保存原始输出预览用于错误诊断（用 rawText 而非提取碎片，能看到真实开头）
+        String preview = rawText.length() > 500 ? rawText.substring(0, 500) + "..." : rawText;
 
         // 策略 1: 直接解析为 JSONArray
         try {
@@ -1194,32 +2131,413 @@ public class AIService {
         }
         int qType = qJson.getInt("type");
         String title = qJson.getString("title");
+        if (title == null || title.trim().isEmpty()) {
+            return null;
+        }
+
+        String optionA = qJson.optString("optionA", "").trim();
+        String optionB = qJson.optString("optionB", "").trim();
+        String optionC = qJson.optString("optionC", "").trim();
+        String optionD = qJson.optString("optionD", "").trim();
 
         // 单选题(type=1)或多选题(type=4)必须有4个非空选项，否则丢弃
         if (qType == 1 || qType == 4) {
-            String optA = qJson.optString("optionA", "").trim();
-            String optB = qJson.optString("optionB", "").trim();
-            String optC = qJson.optString("optionC", "").trim();
-            String optD = qJson.optString("optionD", "").trim();
-            if (optA.isEmpty() || optB.isEmpty() || optC.isEmpty() || optD.isEmpty()) {
+            if (optionA.isEmpty() || optionB.isEmpty() || optionC.isEmpty() || optionD.isEmpty()) {
                 return null; // 选项不完整，丢弃此题
             }
+            // 选项去重：任意两项内容相同（忽略大小写）→ 歧义，丢弃
+            if (hasDuplicateOption(optionA, optionB, optionC, optionD)) {
+                System.out.println("[AIService] 丢弃选项重复的题 type=" + qType
+                        + ": " + (title.length() > 50 ? title.substring(0, 50) + "…" : title));
+                return null;
+            }
+        }
+
+        String answer = qJson.optString("answer", "");
+        String explanation = qJson.optString("explanation", "");
+        // 单选/判断/多选必然存在唯一正确答案：解析若声称「无正确选项 / 无答案」，
+        // 说明模型把推理过程算对了、最后结论却写错（例如算出安全序列后仍写“无正确选项”），
+        // 这类题会在批改时把用户答案误判为错，入库前直接丢弃，由上层触发重生成。
+        if (claimsNoCorrectAnswer(qType, explanation)) {
+            System.out.println("[AIService] 丢弃疑似“无正确答案”的题 type=" + qType
+                    + ": " + (title.length() > 50 ? title.substring(0, 50) + "…" : title));
+            return null;
+        }
+        answer = reconcileAnswerExplanation(qType, answer, explanation,
+                new String[]{optionA, optionB, optionC, optionD});
+
+        // 答案规范化 + 确定性合法性校验（答案与选项冲突的第一道防线）
+        answer = normalizeAndValidateAnswer(qType, answer, title);
+        if (answer == null) {
+            return null; // 答案非法（单选填了多字母、判断非对/错等），丢弃此题
         }
 
         Question q = new Question();
         q.setId(id);
         q.setType(qType);
         q.setTitle(title);
-        q.setOptionA(qJson.optString("optionA", ""));
-        q.setOptionB(qJson.optString("optionB", ""));
-        q.setOptionC(qJson.optString("optionC", ""));
-        q.setOptionD(qJson.optString("optionD", ""));
-        q.setAnswer(qJson.getString("answer"));
+        q.setOptionA(optionA);
+        q.setOptionB(optionB);
+        q.setOptionC(optionC);
+        q.setOptionD(optionD);
+        q.setAnswer(answer);
         q.setReferenceAnswer(qJson.optString("referenceAnswer", ""));
-        q.setExplanation(qJson.optString("explanation", ""));
+        q.setExplanation(explanation);
         q.setScore(qJson.optInt("score", 5));
         q.setCreateTime(now);
         return q;
+    }
+
+    /**
+     * 规范化并校验答案合法性；非法返回 null（调用方丢弃该题）。
+     *
+     *  - 单选(1)：提取唯一 A-D 字母；出现 0 个或 ≥2 个字母（如 "AB"、"A和B"）视为歧义 → null
+     *  - 多选(4)：规范化为去重排序后的 A-D 字母，且至少 2 个；否则 → null
+     *  - 判断(2)：规范化为 "对"/"错"；否则 → null
+     *  - 填空(3)/其他：仅规范化，不丢弃
+     */
+    private String normalizeAndValidateAnswer(int qType, String answer, String title) {
+        if (answer == null) answer = "";
+        String a = answer.trim();
+        if (qType == 1) {
+            String letter = singleChoiceLetter(a);
+            if (letter == null) {
+                System.out.println("[AIService] 丢弃单选答案非法的题: "
+                        + (title.length() > 50 ? title.substring(0, 50) + "…" : title) + " (answer=" + a + ")");
+                return null;
+            }
+            return letter;
+        }
+        String norm = Question.normalizeAnswer(a, qType);
+        if (qType == 4) {
+            if (norm.length() < 2) {
+                System.out.println("[AIService] 丢弃多选答案非法的题: "
+                        + (title.length() > 50 ? title.substring(0, 50) + "…" : title) + " (answer=" + a + ")");
+                return null;
+            }
+        } else if (qType == 2) {
+            if ("正确".equals(norm)) norm = "对";
+            else if ("错误".equals(norm)) norm = "错";
+            if (!norm.equals("对") && !norm.equals("错")) {
+                System.out.println("[AIService] 丢弃判断答案非法的题: "
+                        + (title.length() > 50 ? title.substring(0, 50) + "…" : title) + " (answer=" + a + ")");
+                return null;
+            }
+        }
+        return norm;
+    }
+
+    /** 提取单个 A-D 字母；出现 0 个或 ≥2 个不同字母返回 null（用于单选答案校验，杜绝“多答案”） */
+    private String singleChoiceLetter(String s) {
+        if (s == null) return null;
+        String t = s.replace('Ａ', 'A').replace('Ｂ', 'B').replace('Ｃ', 'C').replace('Ｄ', 'D').toUpperCase();
+        java.util.Set<Character> letters = new java.util.TreeSet<>();
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c >= 'A' && c <= 'D') letters.add(c);
+        }
+        if (letters.size() == 1) return letters.iterator().next().toString();
+        return null;
+    }
+
+    /** 选项去重：任意两项内容相同（忽略大小写）即视为歧义 */
+    private boolean hasDuplicateOption(String a, String b, String c, String d) {
+        String[] arr = {a, b, c, d};
+        for (int i = 0; i < arr.length; i++) {
+            for (int j = i + 1; j < arr.length; j++) {
+                if (arr[i].equalsIgnoreCase(arr[j])) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 纠正「answer 与 explanation 自相矛盾」的题。
+     *
+     * 模型偶发把 answer 写成一个选项字母，但 explanation 里推导出的结论是另一个选项
+     * （例如 answer=B、解析结尾写「因此正确答案是 D」）。这类矛盾会直接判错用户答案，
+     * 必须在入库前纠掉。策略：当 explanation 明确点出最终结论时，以其为准覆盖 answer；
+     * 同时把选项字母规范化为 A/B/C/D 单字母，避免全角Ａ等导致判定失败。
+     *
+     * 判断题(type=2)同理：answer 写「对」、解析却推出「故命题错误」时，以解析结论为准
+     * 覆盖 answer，避免入库后按错误答案批改用户。
+     */
+    private String reconcileAnswerExplanation(int qType, String answer, String explanation, String[] opts) {
+        if (answer == null) answer = "";
+        String a = answer.trim();
+
+        // 1. 选项题：answer 必须是单个 A/B/C/D 字母（兼容全角ＡＢＣＤ 与 "A." 等写法）
+        if (qType == 1 || qType == 4) {
+            String letter = extractOptionLetter(a);
+            if (letter != null) {
+                a = letter;
+            }
+            // 2. 从解析中提取最终结论：正确答案是X / 故选X / 答案是X / 选X
+            String concluded = extractConclusionLetter(explanation);
+            if (concluded != null && !concluded.equals(a)) {
+                System.out.println("[AIService] 纠偏 answer/explanation 矛盾: answer=" + a
+                        + " -> " + concluded + "（依据解析结论）");
+                return concluded;
+            }
+        }
+        // 3. 判断题：解析若给出明确结论（命题正确/错误），且与 answer 矛盾，则以结论为准
+        if (qType == 2) {
+            String concluded = extractJudgeConclusion(explanation);
+            if (concluded != null && !concluded.equals(a)) {
+                System.out.println("[AIService] 纠偏判断题 answer/explanation 矛盾: answer=" + a
+                        + " -> " + concluded + "（依据解析结论）");
+                return concluded;
+            }
+        }
+        return a;
+    }
+
+    /** 判断解析是否声称「没有正确答案」。
+     *
+     *  单选/判断/多选必然存在唯一正确答案。解析一旦出现「无正确选项 / 本题无答案 /
+     *  以上均不对」这类话，说明模型把推理过程算对了、最后结论却写错（例如算出安全序列后
+     *  仍写「本题无正确选项」）。这类题会在批改时把用户答案误判为错，必须在入库前丢弃。
+     */
+    private boolean claimsNoCorrectAnswer(int qType, String explanation) {
+        if (explanation == null || explanation.isEmpty()) return false;
+        if (qType != 1 && qType != 2 && qType != 4) return false;
+        String[] markers = {
+            "无正确选项", "没有正确选项", "无正确答案", "没有正确答案",
+            "本题无答案", "本题没有答案",
+            "以上均不对", "以上都不对", "以上均错误", "以上都不正确", "以上均不正确",
+            "没有选项正确", "无选项正确"
+        };
+        for (String m : markers) {
+            if (explanation.contains(m)) return true;
+        }
+        return false;
+    }
+
+    /** 从「A」「A.」「Ａ」等写法中提取单个选项字母，非法时返回 null */
+    private String extractOptionLetter(String s) {
+        if (s == null) return null;
+        String t = s.replaceAll("[．.]\\s*$", "").trim().toUpperCase();
+        // 全角转半角
+        t = t.replace('Ａ', 'A').replace('Ｂ', 'B').replace('Ｃ', 'C').replace('Ｄ', 'D');
+        if (t.length() == 1 && t.charAt(0) >= 'A' && t.charAt(0) <= 'D') {
+            return t;
+        }
+        return null;
+    }
+
+    /** 从解析文本中提取明确结论的选项字母，例如「因此正确答案是D」「故选 B」「答案为Ｃ」 */
+    private String extractConclusionLetter(String explanation) {
+        if (explanation == null || explanation.isEmpty()) return null;
+        String e = explanation.replace('Ａ', 'A').replace('Ｂ', 'B').replace('Ｃ', 'C').replace('Ｄ', 'D');
+        Pattern p = Pattern.compile("(?:正确选项|正确答案|答案|因此选|所以选|故选|应选|选)\\s*(?:是|为|:|：)?\\s*([ABCD])\\b");
+        Matcher m = p.matcher(e);
+        String found = null;
+        while (m.find()) {
+            found = m.group(1);
+        }
+        return found;
+    }
+
+    /**
+     * 从判断题解析中提取最终结论（对/错）。
+     *
+     * 模型偶发在判断题里把 answer 写成「对」，解析却推导出「故命题错误」。这里识别解析里
+     * 明确的结论性表述，取最后一次出现（结论通常在结尾），返回「对」或「错」；无明确结论返回 null。
+     * 只匹配强结论词（命题/说法 + 正确|错误|成立|不成立，或 故/因此/所以/综上/于是 + 正确|错误|成立|不成立，
+     * 或 答案为 对|错|正确|错误），刻意避开单字「对/错」，防止把「对应」「配对」这类词误判成结论。
+     */
+    private String extractJudgeConclusion(String explanation) {
+        if (explanation == null || explanation.isEmpty()) return null;
+        Pattern p = Pattern.compile(
+            "(?:命题|说法|该命题|该说法|此命题|此说法|上述命题|上述说法)\\s*(?:是|为)?\\s*(正确|错误|成立|不成立)"
+            + "|(?:故|因此|所以|综上|因而|由此可见|于是)\\s*(?:是|为)?\\s*(正确|错误|成立|不成立)"
+            + "|答案\\s*(?:是|为)?\\s*(正确|错误|对|错)");
+        Matcher m = p.matcher(explanation);
+        String last = null;
+        while (m.find()) {
+            String g = m.group();
+            if (g.contains("错误") || g.contains("不成立") || g.endsWith("错")) {
+                last = "错";
+            } else if (g.contains("正确") || g.contains("成立") || g.endsWith("对")) {
+                last = "对";
+            }
+        }
+        return last;
+    }
+
+    /**
+     * AI 质检：深度模式默认跳过验证（reasoner 推理能力强）；
+     * 但数学/408 计算类题目例外——实测 reasoner 也会犯「已执行时长双重计算」
+     * 这类算术错误（如调度题把 Q1 已跑的 4ms 又计入 Q2，周转时间全错），
+     * 因此深度模式下这两类科目仍要做一轮质检。
+     * 普通模式单轮全量复查（keep/fix/drop）。
+     * 非选择题原样保留；质检失败（网络/解析异常）时原样返回，不阻塞出题。
+     */
+    private List<Question> selfVerify(List<Question> questions, String topic, boolean deep) throws IOException {
+        if (questions == null || questions.isEmpty()) return questions;
+        if (topic != null && (topic.contains("阅读") || topic.contains("完形") || topic.contains("cloze"))) {
+            return questions;
+        }
+        // 所有模式（含深度）都必须跑质检：reasoner 出题虽准但偶有计算/答案矛盾，质检是最后一道防线。
+        // 深度模式质检更严格：发现硬伤直接 drop（不再 fix），宁缺毋滥。
+        System.out.println("[AIService][selfVerify] enter size=" + questions.size() + " deep=" + deep
+                + " topic=" + topic);
+        List<Question> verified = verifyOnce(questions, topic, deep);
+        System.out.println("[AIService][selfVerify] exit size=" + verified.size());
+        return verified;
+    }
+
+    /**
+     * 单轮 AI 质检。strict=true（深度模式）时只做严格终审：只保留/丢弃、不再 fix，且只抓确定硬伤，
+     * 避免过度挑剔误删好题；宁缺毋滥，错题直接丢弃。strict=false（普通模式）允许 fix 小问题。
+     * 返回质检后的题目列表（非选择题原样保留）。
+     */
+    private List<Question> verifyOnce(List<Question> questions, String topic, boolean strict) throws IOException {
+        java.util.List<Integer> choiceIdx = new ArrayList<>();
+        JSONArray arr = new JSONArray();
+        for (int i = 0; i < questions.size(); i++) {
+            Question q = questions.get(i);
+            if (q.getType() == 1 || q.getType() == 2 || q.getType() == 4) {
+                choiceIdx.add(i);
+                JSONObject o = new JSONObject();
+                o.put("type", q.getType());
+                o.put("title", q.getTitle() != null ? q.getTitle() : "");
+                o.put("optionA", q.getOptionA() != null ? q.getOptionA() : "");
+                o.put("optionB", q.getOptionB() != null ? q.getOptionB() : "");
+                o.put("optionC", q.getOptionC() != null ? q.getOptionC() : "");
+                o.put("optionD", q.getOptionD() != null ? q.getOptionD() : "");
+                o.put("answer", q.getAnswer() != null ? q.getAnswer() : "");
+                o.put("explanation", q.getExplanation() != null ? q.getExplanation() : "");
+                o.put("score", q.getScore());
+                arr.put(o);
+            }
+        }
+        if (arr.length() == 0) return questions;
+
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 8192);
+        body.put("temperature", 0.2); // 低温度更稳定
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        String prompt;
+        if (strict) {
+            prompt = "你是严格的出题终审员（深度模式质检）。\n"
+                + "质检流程（强制三步，不得跳过）：\n"
+                + "第一步：忽略题目给出的 answer 与 explanation，自己独立解题；\n"
+                + "第二步：将独立结果与题目 answer、解析逐项比对；\n"
+                + "第三步：按下述清单查硬伤并裁决。\n"
+                + "返回 JSON 中每题必须带 check 字段，如实写出第一步的解题过程：数学题必须写出实际算出的关键数值"
+                + "（极限值/导数/积分/概率等）；计算类题（调度/页面置换/磁盘调度/子网划分/Cache）必须列出完整时间轴或逐步模拟表。"
+                + "check 缺失或没有实际计算内容的裁决无效，必须重新质检。\n"
+                + "只抓确定存在的硬伤并判 drop（不要修复、不要改题）：\n"
+                + "1. 多个答案：单选题不止一个正确选项，或多选题漏选/多选了正确项\n"
+                + "2. 答案与选项冲突：answer 指向的选项内容其实不是正确答案\n"
+                + "3. 选项互为等价表述：多个选项是同一条件的等价改写，导致多个选项都对\n"
+                + "4. 题干含糊导致答案无法唯一确定\n"
+                + "5. 计算数值错误：各段执行时长之和必须等于总需求（严禁把前面阶段已执行的时长重复计入后面阶段）、"
+                + "每段不超过时间片上限、时间轴首尾相接无重叠无空洞、周转时间=完成时刻−到达时刻。\n"
+                + "没有硬伤一律 keep，question 字段填 null。\n"
+                + "只返回严格 JSON（不要 Markdown 代码块）：{\"results\":[{\"index\":0,\"check\":\"你的独立解题过程\",\"verdict\":\"keep|drop\",\"reason\":\"一句话理由\",\"question\":null},...]}\n"
+                + "index 是输入数组的下标，必须与输入顺序一致，逐题对应，不要遗漏任何一题。";
+        } else {
+            prompt = "你是严格的出题质检员。逐题复查以下题目，重点抓五类问题：\n"
+                + "质检流程（强制）：先忽略题目给出的 answer 与 explanation 独立解题（在 check 字段写出解题过程与关键数值），"
+                + "再与题目答案比对，然后按下述清单裁决。check 缺失或没有实际计算内容的裁决无效。\n"
+                + "1. 答案与选项冲突：answer 指向的选项内容其实不是正确答案\n"
+                + "2. 多个答案：单选题不止一个正确选项，或多选题漏选/多选了正确项\n"
+                + "3. 有争议/歧义：题干表述含糊，导致答案不唯一或无法唯一确定\n"
+                + "4. 选项互为等价表述：单选/多选里多个选项是同一条件的等价改写（如「结点有左孩子」「2k≤结点总数」「结点不是叶子」本质是同一条件），导致多个选项都对——这类题直接判 drop\n"
+                + "5. 计算类题目数值错误：凡调度/页面置换/磁盘调度/子网划分/Cache 等计算题，必须自己逐步模拟一遍再核对答案与解析。"
+                + "重点核查：①各段执行时长之和是否恰好等于给定总需求（严禁把前面阶段已执行的时长重复计入后面阶段，"
+                + "例如进程在第1级队列已跑4ms、总需求5ms，进入第2级队列后只能再跑1ms 而不是5ms）；"
+                + "②每段时长是否超过所在队列时间片上限；③时间轴是否首尾相接无重叠无空洞；"
+                + "④周转时间=完成时刻−到达时刻。凡答案或解析与逐步模拟结果不符的：能修正答案和解析则 fix，修正不了则 drop\n"
+                + "对每道题返回一个裁决：\n"
+                + "- verdict=keep：题目没问题，question 字段可省略\n"
+                + "- verdict=fix：题目有小问题，question 字段给出修正后的完整题目 JSON（含 type/title/optionA-D/answer/explanation/score，答案必须是唯一正确的 A-D 字母或多选排序字母）\n"
+                + "- verdict=drop：题目有严重歧义、无法修复，question 填 null\n"
+                + "只返回严格 JSON（不要 Markdown 代码块）：{\"results\":[{\"index\":0,\"check\":\"你的独立解题过程\",\"verdict\":\"keep|fix|drop\",\"reason\":\"一句话理由\",\"question\":{...}},...]}\n"
+                + "index 是输入数组的下标，必须与输入顺序一致，逐题对应，不要遗漏任何一题。";
+        }
+        sysMsg.put("content", prompt);
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        userMsg.put("content", "请复查以下题目：\n" + arr.toString());
+        messages.put(userMsg);
+        body.put("messages", messages);
+
+        long vt0 = System.currentTimeMillis();
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "verify",
+                "质检:" + (topic != null ? topic : "") + (strict ? "(严格终审)" : ""));
+        System.out.println("[AIService][verifyOnce] http耗时=" + (System.currentTimeMillis() - vt0)
+                + "ms 响应长度=" + (responseBody == null ? -1 : responseBody.length()));
+        System.out.println("[AIService][verifyOnce] 响应预览="
+                + (responseBody != null && responseBody.length() > 600 ? responseBody.substring(0, 600) : responseBody));
+        String rawText = extractContent(responseBody);
+        String jsonStr = extractJSON(rawText);
+
+        try {
+            JSONObject root = new JSONObject(jsonStr);
+            JSONArray results = root.getJSONArray("results");
+            String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
+
+            // 原题下标 → choice 子数组下标 的映射
+            java.util.Map<Integer, Integer> subOf = new java.util.HashMap<>();
+            for (int s = 0; s < choiceIdx.size(); s++) subOf.put(choiceIdx.get(s), s);
+
+            java.util.Map<Integer, String> verdicts = new java.util.HashMap<>();
+            java.util.Map<Integer, JSONObject> fixes = new java.util.HashMap<>();
+            for (int i = 0; i < results.length(); i++) {
+                JSONObject r = results.getJSONObject(i);
+                int idx = r.optInt("index", -1);
+                if (idx < 0 || idx >= arr.length()) continue;
+                String v = r.optString("verdict", "keep");
+                // 严格模式（深度）只允许 keep/drop：忽略模型的 fix，避免修复引入新错误
+                if (strict && !"drop".equals(v)) v = "keep";
+                verdicts.put(idx, v);
+                if ("fix".equals(v) && r.opt("question") instanceof JSONObject) {
+                    fixes.put(idx, r.getJSONObject("question"));
+                }
+            }
+
+            List<Question> out = new ArrayList<>();
+            for (int i = 0; i < questions.size(); i++) {
+                Integer sub = subOf.get(i);
+                if (sub == null) { // 非选择题原样保留
+                    out.add(questions.get(i));
+                    continue;
+                }
+                String v = verdicts.get(sub);
+                if ("drop".equals(v)) {
+                    Question dq = questions.get(i);
+                    System.out.println("[AIService] 质检丢弃题: " + (dq.getTitle() != null && dq.getTitle().length() > 40 ? dq.getTitle().substring(0, 40) + "…" : dq.getTitle()));
+                    continue;
+                }
+                if ("fix".equals(v) && fixes.containsKey(sub)) {
+                    JSONObject fj = fixes.get(sub);
+                    if (!fj.has("type")) fj.put("type", questions.get(i).getType());
+                    if (!fj.has("score")) fj.put("score", questions.get(i).getScore());
+                    Question fixed = buildQuestion(fj, -1, now);
+                    if (fixed != null) {
+                        fixed.setId(questions.get(i).getId());
+                        out.add(fixed);
+                    } else {
+                        // 修正后仍非法 → 丢弃
+                        System.out.println("[AIService] 质检修正后仍非法，丢弃题 index=" + i);
+                    }
+                    continue;
+                }
+                out.add(questions.get(i));
+            }
+            return out;
+        } catch (Exception e) {
+            System.err.println("[AIService] 质检解析失败，忽略质检: " + e.getMessage());
+            return questions;
+        }
     }
 
     /** 策略 1: 直接按 JSONArray 解析 */
@@ -1658,6 +2976,16 @@ public class AIService {
 
     // ==================== 请求构造 ====================
 
+    /** 出题设置模型：deep=true 走推理模型(genModel)，否则走通用模型(model)快速出题。
+     *  deepseek-reasoner 不支持 temperature/top_p 等采样参数，携带可能被网关拒绝(400)，故省略。 */
+    private void putGenModel(JSONObject body, boolean deep) {
+        String m = deep ? genModel : model;
+        body.put("model", m);
+        if (!m.toLowerCase().contains("reasoner")) {
+            body.put("temperature", temperature);
+        }
+    }
+
     /** 构建系统提示词 */
     private String buildSystemPrompt() {
         return "你是一个专业的考试出题助手。严格遵循以下规则：\n"
@@ -1683,6 +3011,35 @@ public class AIService {
                 + "  - 下标用下划线如 X₁、X₂，上标用 ^ 如 σ²\n"
                 + "  - 向量用小写粗体如 b，矩阵用大写粗体如 A\n"
                 + "\n"
+                + "【答案化简规范 - 必须遵守】\n"
+                + "  - 所有答案必须化简到最简形式：能算出具体数值的一定要算出最终结果，严禁把未化简的表达式当答案\n"
+                + "  - 例如：sin(π/2) 要写成 1、cos 0 写成 1、√4 写成 2、2³ 写成 8、log 1 写成 0\n"
+                + "  - 分式必须约分：4/8 写成 1/2；根式必须化简：√8 写成 2√2\n"
+                + "  - 单选/多选的正确选项内容必须是化简后的最简结果，answer 字母必须指向那个化简后的选项；填空/解答题的参考答案也必须给出化简后的最终结果\n"
+                + "\n"
+                + "【题目表述严谨性 - 必须遵守】\n"
+                + "  - 涉及极限、趋近的表述必须用精确术语：\"趋近于0 / 趋于0 / 趋于无穷大 / 无限接近\"，严禁用\"远小于 / 差得多 / 很小 / 很大\"等含糊说法替代\n"
+                + "  - 例：\"时间片趋近于0\" 不得写成 \"时间片远小于切换开销\"（10 远小于 1000000，但 10 并不趋近于 0）\n"
+                + "  - 题目给出的条件必须明确、无歧义、可据以唯一确定答案，禁止因表述含糊而导致答案不唯一或无法判断\n"
+                + "\n"
+                + "【答案一致性 - 必须遵守】\n"
+                + "  - explanation 的结论必须与 answer 字段完全一致：answer 填哪个字母，解析里\"正确答案/应选\"就必须是哪个字母\n"
+                + "  - 严禁解析结论与 answer 字段矛盾（如 answer=D 但解析却写\"正确答案是 C\"，这是严重错误）\n"
+                + "  - 解析里凡是提到正确选项的字母，都必须与 answer 字段一致\n"
+                + "  - 判断题同理：answer=\"对\"时解析结论必须是\"对/正确\"，answer=\"错\"时解析结论必须是\"错/错误\"\n"
+                + "  - 解析必须给出唯一、明确的结论，严禁自相矛盾、反复改口（如\"对…但错…因此又是对的\"这种来回摇摆一律禁止）\n"
+                + "  - 严禁在解析中暴露你的犹豫、推导过程的反转或\"其实有两种说法\"等自我否定式表述\n"
+                + "\n"
+                + "【唯一正确答案 - 最高优先级】\n"
+                + "  - 单选题必须有且仅有一个正确选项，其余三个选项必须明显错误、可被明确排除\n"
+                + "  - 严禁出现两个选项都正确、或都说得通的情况；一旦出现多答案，该题作废重出\n"
+                + "  - 多选题的正确答案集合必须完整且无争议，干扰项必须明显错误\n"
+                + "  - 判断题必须是客观事实/定义上的唯一判断，严禁出学界尚有争议、或依赖主观判断的命题\n"
+                + "  - 严禁出答案依赖语境缺失、表述含糊、无法唯一确定答案的歧义题\n"
+                + "  - answer 必须准确指向那个唯一正确选项的字母，且该选项内容必须确实是正确答案（答案与选项绝不能冲突）\n"
+                + "  - 严禁出「下列哪项是……的前提/条件/充要条件」这类问法：一旦正确条件存在多种等价表述，模型往往会把等价说法同时塞进 A/B/C，导致多个正确选项（例如「结点有左孩子」「2k≤结点总数」「结点不是叶子」本质是同一条件）——这类题一律禁止\n"
+                + "  - 单选题四个选项必须是同一层面、彼此并列、互不等价的可区分概念；严禁把正确条件的等价改写拆成多个选项\n"
+                + "\n"
                 + "【JSON 结构】\n"
                 + "数组中每个元素是一个题目对象，字段如下：\n"
                 + "  type   : 整数，1=单选题，2=判断题，3=填空题，4=多选题，5=解答题\n"
@@ -1703,6 +3060,11 @@ public class AIService {
                 + "【多选题特别说明】\n"
                 + "多选题至少有2个正确选项，answer字段为正确选项字母按顺序拼接（如\"ABD\"、\"BC\"）\n"
                 + "每个选项必须看起来合理，起到干扰作用\n"
+                + "\n"
+                + "【判断题特别说明】\n"
+                + "判断题的 answer 字段只能填 \"对\" 或 \"错\"，且必须是该命题在客观事实/定义上的正确判断。\n"
+                + "出题步骤：先独立判断命题本身是真还是假，再据此填 answer——命题为真填\"对\"，命题为假填\"错\"，不允许凭感觉或为了\"设置陷阱\"而故意写反。\n"
+                + "explanation 必须给出唯一结论（对/错）+ 一条关键理由，简短有力，禁止把推演过程的正反两种说法都写出来。\n"
                 + "\n"
                 + "【填空题特别说明】\n"
                 + "填空题的 answer 字段填写参考答案。参考答案可以给出多个可接受的答案，用分号或\"或\"分隔\n"
@@ -1749,22 +3111,8 @@ public class AIService {
                 break;
             default: typeName = "题目";
         }
-        String diffLabel;
-        String diffDesc;
-        switch (difficulty) {
-            case 1:
-                diffLabel = "简单";
-                diffDesc = "考察基础概念和常见知识点，适合初学者";
-                break;
-            case 3:
-                diffLabel = "困难";
-                diffDesc = "考察深入理解和综合运用，涉及细节和边缘情况";
-                break;
-            default:
-                diffLabel = "中等";
-                diffDesc = "考察理解与应用能力，需要一定的分析判断";
-                break;
-        }
+        String diffLabel = difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等";
+        String diffDesc = difficultyDesc(topic, difficulty);
 
         // 随机种子：让 AI 每次出不同的题
         String[] angles = {
@@ -1785,24 +3133,46 @@ public class AIService {
         };
         String angle = angles[(int) (Math.random() * angles.length)];
         String hint = hints[(int) (Math.random() * hints.length)];
-        boolean isMath = topic.contains("数学") || topic.contains("高数") || topic.contains("微积分")
-                || topic.contains("线性代数") || topic.contains("概率") || topic.contains("几何")
-                || topic.contains("统计");
+        boolean isMath = isMathTopic(topic);
         String mathGuard = isMath ? "- 【重要】严禁出物理、力学、工程应用类题目，必须聚焦数学理论本身，出纯数学题\n" : "";
         // 强随机种子
         String nonce = Long.toHexString(System.nanoTime());
 
-        // 常见套路题禁止列表（根据主题动态生成）——作为提示词中明确禁止的题目
-        String bannedPatterns = "";
-        if (topic.contains("泊松") || topic.contains("概率")) {
-            bannedPatterns = "【严禁以下套路题】\n- 禁止出「P(X=1)=P(X=2) 求λ」及其变形\n- 禁止出「已知期望和方差相等判断分布」\n";
+        // 常见套路题禁止列表（根据主题动态生成）——作为提示词中明确禁止的题目。
+        // 注意：科目名「数一/数二/数三」并不含「概率」「矩阵」「高数」字样，
+        // 因此必须把整个考研数学也算进来，否则按大科目出题时这些禁令会全部失效。
+        boolean kyMath = isKaoyanMath(topic);
+        StringBuilder banned = new StringBuilder();
+        if (kyMath || topic.contains("泊松") || topic.contains("概率")) {
+            banned.append("- 禁止出「P(X=1)=P(X=2) 求λ」及其一切变形（包括 P(X=1)=2P(X=2) 这类只换系数的）\n")
+                  .append("- 禁止出「已知期望和方差相等判断分布」\n")
+                  .append("- 禁止出「投一枚硬币/掷一个骰子…」这种高中古典概型送分题\n")
+                  .append("- 禁止出「已知正态分布 N(μ,σ²)，查表求 P(X<a)」这种一步查表题\n");
         }
-        if (topic.contains("矩阵") || topic.contains("线性代数")) {
-            bannedPatterns = "【严禁以下套路题】\n- 禁止出「求2×2矩阵的逆矩阵」\n- 禁止出「判断向量是否线性相关」这种过于简单的题\n";
+        if (kyMath || topic.contains("矩阵") || topic.contains("线性代数")) {
+            banned.append("- 禁止出「求2×2矩阵的逆矩阵」\n")
+                  .append("- 禁止出「判断向量是否线性相关」这种过于简单的题\n")
+                  .append("- 禁止出「已知特征值与特征向量，直接求 Aβ 的坐标」这类一步代入题\n")
+                  .append("- 禁止出「给一个具体3×3矩阵，直接算行列式」这种计算器题\n")
+                  .append("- 禁止出「求矩阵 A=[] 的秩」且矩阵本身已是行阶梯形或接近阶梯形的送分题\n");
         }
-        if (topic.contains("微积分") || topic.contains("高数")) {
-            bannedPatterns = "【严禁以下套路题】\n- 禁止出「求y=x²的导数」这种过于基础的题\n- 禁止出「求∫x dx」\n";
+        if (kyMath || topic.contains("微积分") || topic.contains("高数")) {
+            banned.append("- 禁止出「求y=x²的导数」这种过于基础的题\n")
+                  .append("- 禁止出「求∫x dx」\n")
+                  .append("- 禁止出「给定 f(a)、f(b) 直接用拉格朗日中值定理求 f'(ξ)」这类一步代入题\n")
+                  .append("- 禁止出「求 lim(x→0) sinx/x」「求 lim(x→∞) (1+1/x)^x」这种重要极限的纯数字默写题\n")
+                  .append("- 禁止出「求 y=e^x 的不定积分」「y=lnx 求 dy/dx」这种套微分/积分表题\n")
+                  .append("- 禁止出「给一个多项式，求其在某点的函数值/极值」这种初中代数题\n");
         }
+        // 考研数学：统一强化禁令，防止"简单档"退回课本坐标系
+        if (kyMath) {
+            banned.append("- 【考研数学铁律-极高优先级】严禁任何「本科期末考以下」难度的题！\n")
+                  .append("- 【考研数学铁律】即使难度选了简单，也不能出'定义抄一遍、公式代一次'的题。\n")
+                  .append("  真题的第 1 题都不会这样出：必须有变形/辨析/联动之一，否则就是废题，必须重出。\n")
+                  .append("- 单选题的4个选项必须都是精心设计的干扰项，不能出现'A比B大一眼就能排除'的凑数选项；\n")
+                  .append("  每个错误选项都对应一种典型错误做法（符号错、漏条件、概念混淆、计算漏项）。\n");
+        }
+        String bannedPatterns = banned.length() == 0 ? "" : "【严禁以下套路题】\n" + banned;
 
         // 阅读理解类主题 → 先生成短文，再出题
         boolean isReading = topic.contains("阅读") || topic.contains("完形") || topic.contains("cloze");
@@ -1811,7 +3181,8 @@ public class AIService {
             readingPrefix = "【阅读理解模式-严格遵循】请先写一篇与「" + topic + "」相关的英文短文。\n"
                 + "【篇幅铁律】写4个完整段落，每段不少于120英文单词。短文总词数必须≥500词。词数不够就加具体例子、数据、引用、对比论证。绝对不能少于400词！\n"
                 + "【格式】把短文放到每道题的 title 开头，用【】框起来，格式：【短文内容】题目文本。\n"
-                + "【题目】基于短文细节内容出阅读理解题（细节题、推断题、主旨题），不是概念解释题。\n\n";
+                + "【题目】基于短文细节内容出阅读理解题（细节题、推断题、主旨题），不是概念解释题。\n"
+                + "【解析语言】explanation 必须用中文为主、可中英结合（保留关键英文词句），严禁只写英文解析。\n\n";
         }
 
         return readingPrefix
@@ -1820,17 +3191,168 @@ public class AIService {
                 + "\n"
                 + typeExtraHint
                 + bannedPatterns
+                + spreadInstruction(topic, count)
                 + "要求：\n"
                 + "- 只返回纯 JSON 数组，不要 Markdown 代码块\n"
                 + "- 题目要覆盖该主题的不同方面，避免雷同\n"
                 + "- 本次出题角度：「" + angle + "」\n"
                 + "- " + hint + "\n"
                 + mathGuard
+                + mathSanityGuard(isMath)
+                + csSanityGuard(isCS408(topic))
                 + "- 【极高优先级】严禁出教科书中的经典例题及其数字变形！\n"
                 + "- 【极高优先级】你之前可能出过的任何题目本次都禁止再次出现！\n"
                 + "- 每道题必须使用不同的数字、不同的场景、不同的问法\n"
                 + "- 直接输出，不要任何前缀或后缀文字\n"
                 + "- 【关键】本次请求唯一标识: " + nonce + "。这是一个全新的出题任务，请生成与你训练数据中任何典型题目都不同的原创题目。";
+    }
+
+    /** 是否为考研数学科目。注意「数一」等科目名里没有「数学」二字，
+     *  只判 contains("数学") 会漏掉整个大科目出题的场景。 */
+    private boolean isKaoyanMath(String topic) {
+        if (topic == null) return false;
+        return topic.contains("数一") || topic.contains("数二") || topic.contains("数三")
+                || topic.contains("数学一") || topic.contains("数学二") || topic.contains("数学三")
+                || topic.contains("考研数学");
+    }
+
+    /** 是否为数学类主题（含考研数学科目名与各分支名） */
+    private boolean isMathTopic(String topic) {
+        if (topic == null) return false;
+        return isKaoyanMath(topic) || topic.contains("数学") || topic.contains("高数")
+                || topic.contains("微积分") || topic.contains("线性代数") || topic.contains("概率")
+                || topic.contains("几何") || topic.contains("统计");
+    }
+
+    /** 是否为 408 计算机学科科目（数据结构/组成原理/操作系统/计算机网络） */
+    private boolean isCS408(String topic) {
+        if (topic == null) return false;
+        return topic.contains("408") || topic.contains("数据结构") || topic.contains("计算机组成")
+                || topic.contains("操作系统") || topic.contains("计算机网络");
+    }
+
+    /**
+     * 难度描述。
+     *
+     * 考研数学三档难度必须完整锚定在"真题坐标系"里，而不是课本坐标系：
+     *  - 模型默认把「简单」理解为「课本例题 / 定义代入」，但真题里即使是公认最容易的
+     *    选择题第 1~3 题，也高于本科期末考水平——考的是概念辨析 + 关键变形，不是白送。
+     *  - 「中等」要覆盖真题选择中段到后段（4~6/7 题），需要自己找方法、算多步。
+     *  - 「困难」对应选择压轴（第 7~8 题）+ 填空最后一题 + 解答题后半段，
+     *    这是用户反馈"数一选择难才刚刚符合"的难度基准线。
+     */
+    private String difficultyDesc(String topic, int difficulty) {
+        String t = topic == null ? "" : topic;
+        if (isKaoyanMath(t)) {
+            switch (difficulty) {
+                case 1:
+                    return "【基准】对标考研数学真题『容易档』——即真题 选择题 1~3 题、填空题 1~2 题的位置。\n"
+                         + "【强调】这不是「本科高数课本题」：即使是真题的送分题，也仍然是考研语境下的容易，\n"
+                         + "       至少满足以下之一：① 概念辨析 + 易错陷阱（4个选项对应4种常见错法）；\n"
+                         + "       ② 一次非平凡的转化/变形后再接 2~3 步计算；\n"
+                         + "       ③ 两个知识点联动（例如极限+间断点、矩阵秩+线性方程组）。\n"
+                         + "【严禁】定义直接代入、套一个公式即出答案、课后习题数字变形、一眼就能看出答案的题——\n"
+                         + "       这类题在考研真题中不存在，连第 1 题都不会这么出。";
+                case 3:
+                    return "【基准】对标考研数学真题『困难档』——即 选择题第 7~8 题（选择压轴）、\n"
+                         + "       填空题最后一题、解答题后半段/最后一问 的水平。\n"
+                         + "【选择压轴特征】不要以为选择题就简单：数一第 7~8 题（线代/概率位置）本身就是「小型解答题」，\n"
+                         + "       必须具备：① 跨知识点综合（例如 二次型+特征值+几何应用、多维分布+大数定律）；\n"
+                         + "       ② 多步推理或分类讨论；③ 四个干扰项分别对应高频易错点，不能一眼排除。\n"
+                         + "【大题压轴特征】跨章节综合（中值定理+级数、二重积分+分布函数、空间解析+多元极值），\n"
+                         + "       含技巧性构造、辅助函数、边界/端点讨论，答案不明显。";
+                default:
+                    return "【基准】对标考研数学真题『中档』——即 选择题第 4~6 题、填空题第 3~5 题、\n"
+                         + "       解答题前两道（非压轴）的水平。\n"
+                         + "【要求】需要多步计算并自行选择正确方法；选择题的四个选项必须设置强干扰项\n"
+                         + "       （典型错误做法算出来恰好对应某个错误选项），禁止凑数选项。\n"
+                         + "       题目读一遍不能直接报答案，至少要动笔 2~3 步以上才能锁定结果。";
+            }
+        }
+        if (t.contains("408") || t.contains("数据结构") || t.contains("计算机组成")
+                || t.contains("操作系统") || t.contains("计算机网络")) {
+            switch (difficulty) {
+                case 1:
+                    return "对标 408 真题中的『容易题』——单项选择题前段水平，"
+                         + "考察概念的准确辨析而非名词复述，仍需一步推理或计算";
+                case 3:
+                    return "对标 408 真题中的『综合应用题』——需要多知识点联动、"
+                         + "带具体数值计算或完整算法/流程分析";
+                default:
+                    return "对标 408 真题中的『中档选择题』水平，考察机制理解与典型场景分析";
+            }
+        }
+        if (t.contains("政治")) {
+            switch (difficulty) {
+                case 1:  return "对标考研政治真题单选题水平，考察对原理表述的准确辨析，而非死记硬背";
+                case 3:  return "对标考研政治真题多选题/材料分析题水平，需要辨析易混选项并结合材料";
+                default: return "对标考研政治真题中档题水平，考察原理理解与时政结合";
+            }
+        }
+        // 非考研科目：保留原有通用描述
+        switch (difficulty) {
+            case 1:  return "考察基础概念和常见知识点";
+            case 3:  return "考察深入理解和综合运用，涉及细节和边缘情况";
+            default: return "考察理解与应用能力，需要一定的分析判断";
+        }
+    }
+
+    /**
+     * 数学题正确性自检要求。
+     *
+     * 起因：曾生成过 f(x,y)=6xy 在单位正方形上的「概率密度」（全域积分为 3 而非 1），
+     * 且模型在 explanation 里自述「题目有误…此处按 f(x,y)=4xy 计算」，
+     * 废题仍照常发给了用户。
+     */
+    private String mathSanityGuard(boolean isMath) {
+        if (!isMath) return "";
+        return "- 【正确性自检-极高优先级】每道题输出前必须自检：概率密度在全域上的积分必须恰好等于 1；"
+             + "分布参数、矩阵阶数、积分上下限等条件必须相容且有解；最终答案应能化简为确定的值。\n"
+             + "- 【正确性自检】若自检不通过，必须重新构造题目后再输出。"
+             + "严禁把有问题的题目连同「题目有误」「此处按…计算」「正确题目应改为…」之类的说明"
+             + "一起写进 explanation —— 这类输出一律视为不合格。\n";
+    }
+
+    /**
+     * 408 计算类题目数值自检要求。
+     *
+     * 起因：曾生成过多级反馈队列调度题，解析中 P2 在第2级队列「运行 5ms 完成」，
+     * 但 P2 已在第1级队列跑了 4ms（总需求才 5ms，只剩 1ms），属于典型的
+     * 「已执行时长双重计算」错误，导致周转时间答案严重偏差。数学有 mathSanityGuard，
+     * 408 的调度/置换/划分类计算题同样需要数值自检。
+     */
+    private String csSanityGuard(boolean isCS) {
+        if (!isCS) return "";
+        return "- 【数值自检-极高优先级】凡涉及计算的题（进程调度/周转时间、页面置换、磁盘调度、"
+             + "Cache 映射、子网划分、CRC、流水线、PV 操作信号量值等），输出前必须先逐步模拟再作答：\n"
+             + "  ① 每个进程/请求的各段执行时长之和必须恰好等于题目给定的总需求，"
+             + "严禁把前面阶段已执行的时长重复计入后面阶段；\n"
+             + "  ② 每一段执行时长不得超过所在队列/设备的时间片或服务上限；\n"
+             + "  ③ 时间轴必须首尾相接：下一段的开始时刻 = 上一段结束时刻，不得重叠或留洞；\n"
+             + "  ④ 周转时间 = 完成时刻 − 到达时刻；带权周转时间 = 周转时间 ÷ 服务时间；\n"
+             + "  ⑤ 最终答案必须能从时间轴逐步推出，explanation 中的每一时刻都要与答案互相一致。\n"
+             + "- 【数值自检】若自检不通过，必须重新计算后再输出。"
+             + "严禁把错误过程连同「题目有误」「应为…」之类的说明写进 explanation。\n";
+    }
+
+    /** 大科目（未选知识点）需跨板块分布出题，避免全部集中在单一子科目 */
+    private String spreadInstruction(String topic, int count) {
+        if (topic == null) return "";
+        if (topic.contains("重点考察")) return ""; // 已选知识点 → 聚焦出题，不强制分散
+        String subAreas;
+        if (topic.contains("数一") || topic.contains("数学一") || topic.contains("数三") || topic.contains("数学三")) {
+            subAreas = "高等数学、线性代数、概率论与数理统计";
+        } else if (topic.contains("数二") || topic.contains("数学二")) {
+            subAreas = "高等数学、线性代数（不含概率论）";
+        } else if (topic.contains("408") || topic.contains("计算机综合")) {
+            subAreas = "数据结构、计算机组成原理、操作系统、计算机网络";
+        } else if (topic.contains("政治")) {
+            subAreas = "马克思主义基本原理、毛泽东思想和中国特色社会主义理论体系、中国近现代史纲要、思想道德与法治、形势与政策";
+        } else {
+            return "";
+        }
+        return "【跨板块分布-极高优先级】「" + topic + "」是一个综合科目，本次 " + count
+            + " 道题必须平均分散到它的各主要板块（" + subAreas + "），严禁全部集中在单一板块（例如不能都出概率论），每道题尽量落在不同板块。\n";
     }
 
     /** 解答题系统提示词 */
@@ -1855,6 +3377,7 @@ public class AIService {
                 + "- 题干必须包含完整信息（已知、求解），可用 $...$ 和 $$...$$ 包裹数学公式\n"
                 + "- 可包含多个小问（如(1)(2)(3)）\n"
                 + "- 参考答案给出关键推导步骤和最终答案\n"
+                + "- 最终答案必须化简到最简：如 sin(π/2) 写成 1、√8 写成 2√2、4/8 写成 1/2\n"
                 + "- 严禁出纯概念背诵题，必须出需要计算/推导/分析的综合题\n"
                 + "\n"
                 + "【严禁事项】\n"
@@ -1865,29 +3388,13 @@ public class AIService {
 
     /** 解答题用户提示词 */
     private String buildShortAnswerUserPrompt(String topic, int difficulty, int count) {
-        String diffLabel;
-        String diffDesc;
-        switch (difficulty) {
-            case 1:
-                diffLabel = "简单";
-                diffDesc = "考察基础概念和基本计算";
-                break;
-            case 3:
-                diffLabel = "困难";
-                diffDesc = "考察深入理解、综合运用和复杂推导能力";
-                break;
-            default:
-                diffLabel = "中等";
-                diffDesc = "考察对知识点的理解与综合运用能力";
-                break;
-        }
+        String diffLabel = difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等";
+        String diffDesc = difficultyDesc(topic, difficulty);
 
         String nonce = Long.toHexString(System.nanoTime());
 
         // 判断是否为数学主题
-        boolean isMath = topic.contains("数学") || topic.contains("高数") || topic.contains("微积分")
-                || topic.contains("线性代数") || topic.contains("概率") || topic.contains("几何")
-                || topic.contains("统计") || topic.contains("函数");
+        boolean isMath = isMathTopic(topic) || topic.contains("函数");
 
         StringBuilder sb = new StringBuilder();
         sb.append("生成 ").append(count).append(" 道关于「").append(topic).append("」的解答题（type=5）。\n");
@@ -1898,9 +3405,11 @@ public class AIService {
             sb.append("可包含多个小问如(1)(2)(3)，参考答案给出推导步骤和最终答案。\n");
             sb.append("严禁出纯文字背诵题、概念解释题！\n");
         }
+        sb.append(spreadInstruction(topic, count));
         sb.append("\n要求：\n");
         sb.append("- 只返回纯 JSON 数组，不要 Markdown 代码块\n");
         sb.append("- 题目要覆盖该主题的不同方面，避免雷同\n");
+        sb.append(mathSanityGuard(isMath));
         sb.append("- 直接输出，不要任何前缀或后缀文字\n");
         sb.append("- 【关键】本次请求唯一标识: ").append(nonce)
           .append("。请确保生成的题目与你以往出过的完全不同。");
@@ -1919,6 +3428,7 @@ public class AIService {
                 + "2. 优先考察教案中的重点、难点和核心概念\n"
                 + "3. 题目难度应与教案的教学深度匹配\n"
                 + "4. 覆盖教案中不同章节/方面的知识点，避免题目雷同\n"
+                + "5. 数学答案必须化简到最简形式，能算出具体数值的一定要算出最终结果（如 sin(π/2) 写成 1、√8 写成 2√2、4/8 写成 1/2）\n"
                 + "\n"
                 + "【输出格式】\n"
                 + "你必须且只能返回一个纯 JSON 数组，不要包含任何说明文字、Markdown 标记或代码块。\n"
@@ -1971,28 +3481,14 @@ public class AIService {
             case 5: typeName = "解答题"; break;
             default: typeName = "题目";
         }
-        String diffLabel;
-        String diffDesc;
-        switch (difficulty) {
-            case 1:
-                diffLabel = "简单";
-                diffDesc = "考察基础概念和常见知识点，适合初学者";
-                break;
-            case 3:
-                diffLabel = "困难";
-                diffDesc = "考察深入理解和综合运用，涉及细节和边缘情况";
-                break;
-            default:
-                diffLabel = "中等";
-                diffDesc = "考察理解与应用能力，需要一定的分析判断";
-                break;
-        }
+        String diffLabel = difficulty == 1 ? "简单" : difficulty == 3 ? "困难" : "中等";
+        String diffDesc = difficultyDesc(topic, difficulty);
 
         StringBuilder sb = new StringBuilder();
         sb.append("请根据以下教案内容，生成 ").append(count).append(" 道").append(typeName)
           .append("，难度：").append(diffLabel).append("（").append(diffDesc).append("）。\n");
         if (topic != null && !topic.trim().isEmpty()) {
-            sb.append("重点围绕主题：「").append(topic).append("」出题。\n");
+            sb.append("必须严格围绕主题：「").append(topic).append("」出题，题目的考点必须属于该主题，禁止自行更换为其他考点或章节。\n");
         } else {
             sb.append("请自动识别教案中的核心知识点并据此出题。\n");
         }
@@ -2239,9 +3735,8 @@ public class AIService {
     /** 从一块文本中提取题目 */
     private JSONArray extractChunk(String text, int chunkIndex, int totalChunks) throws IOException {
         JSONObject body = new JSONObject();
-        body.put("model", model);
+        putGenModel(body, false);
         body.put("max_tokens", 8192);  // 足够输出~30题+解析
-        body.put("temperature", 0.3);
 
         JSONArray messages = new JSONArray();
         JSONObject sysMsg = new JSONObject();
@@ -2399,9 +3894,8 @@ public class AIService {
     /** 回退方案：基于文本生成题目 */
     private JSONArray generateFromChunk(String text) throws IOException {
         JSONObject body = new JSONObject();
-        body.put("model", model);
+        putGenModel(body, false);
         body.put("max_tokens", 4096);
-        body.put("temperature", 0.7);
 
         JSONArray messages = new JSONArray();
         JSONObject sysMsg = new JSONObject();
@@ -2555,25 +4049,73 @@ public class AIService {
         };
     }
 
+    /** 编程题专属快捷知识点：只保留真正有编程/算法题的领域 */
+    public static String[] getProgrammingTopicSuggestions() {
+        return new String[] {
+            "数组", "字符串", "链表", "二叉树", "排序算法",
+            "动态规划", "贪心算法", "栈与队列", "哈希表", "二分查找"
+        };
+    }
+
     // ==================== HTTP 通信 ====================
 
     /**
      * HTTP POST 请求
      */
+    /**
+     * 点读笔：把单个英文单词/词组翻译成简短中文释义（供阅读理解点击查词用）。
+     * @param word    待翻译的单词
+     * @param context 所在句子（用于消歧，可为空）
+     */
+    public String translateWord(String word, String context) throws IOException {
+        String w = word == null ? "" : word.trim();
+        if (w.isEmpty()) return "";
+
+        JSONObject body = new JSONObject();
+        body.put("model", model);
+        body.put("max_tokens", 60);
+        body.put("temperature", 0.2);
+
+        JSONArray messages = new JSONArray();
+        JSONObject sysMsg = new JSONObject();
+        sysMsg.put("role", "system");
+        sysMsg.put("content", "你是英汉词典。给出英文单词在给定语境下最准确的中文释义，只返回释义本身（2~8 个汉字），不要拼音、不要例句、不要解释。");
+        messages.put(sysMsg);
+
+        JSONObject userMsg = new JSONObject();
+        userMsg.put("role", "user");
+        String ctx = (context != null && !context.trim().isEmpty()) ? "语境：" + context.trim() + "。" : "";
+        userMsg.put("content", "单词：" + w + "。" + ctx);
+        messages.put(userMsg);
+        body.put("messages", messages);
+
+        String responseBody = httpPostWithLog(apiUrl, body.toString(), "translate", "单词:" + w);
+        String content = extractContent(responseBody);
+        if (content == null) return "";
+        return content.trim()
+                .replaceAll("[\"“”'‘’]", "")
+                .replaceAll("[。.；;，,、]+$", "")
+                .trim();
+    }
+
     private String httpPost(String urlStr, String jsonBody) throws IOException {
         return httpPostWithLog(urlStr, jsonBody, "api", "");
     }
 
     /** 带日志的 HTTP POST — 记录每次 AI 调用的耗时和结果（论文实验数据） */
     private String httpPostWithLog(String urlStr, String jsonBody, String callType, String topic) throws IOException {
+        return httpPostWithLog(urlStr, jsonBody, callType, topic, timeoutMs);
+    }
+
+    private String httpPostWithLog(String urlStr, String jsonBody, String callType, String topic, int timeoutMsOverride) throws IOException {
         long start = System.currentTimeMillis();
         try {
             URL url = new URL(urlStr);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
-            conn.setConnectTimeout(timeoutMs);
-            conn.setReadTimeout(timeoutMs);
+            conn.setConnectTimeout(timeoutMsOverride);
+            conn.setReadTimeout(timeoutMsOverride);
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Authorization", "Bearer " + apiKey);
 

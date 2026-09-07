@@ -28,7 +28,7 @@
     <link rel="stylesheet" href="css/style.css?v=99">
     <%@ include file="mathjax.jsp" %>
     <style>
-        .challenge-card { max-width: 700px; margin: 40px auto; background: #fff; border-radius: 16px; padding: 40px; box-shadow: 0 4px 24px rgba(0,0,0,0.08); }
+        .challenge-card { max-width: 1200px; margin: 40px auto; background: #fff; border-radius: 16px; padding: 40px; box-shadow: 0 4px 24px rgba(0,0,0,0.08); }
         .challenge-header { text-align: center; margin-bottom: 28px; }
         .challenge-header .day-icon { font-size: 3rem; }
         .challenge-header h2 { font-size: 1.4rem; margin: 8px 0; }
@@ -56,6 +56,11 @@
         .result-text { font-size: 1.2rem; font-weight: 700; margin-top: 4px; }
         .done-card { text-align: center; padding: 60px 40px; }
         .done-icon { font-size: 4rem; }
+        .loading-overlay { position: fixed; inset: 0; background: rgba(255,255,255,0.88); display: none; align-items: center; justify-content: center; z-index: 9999; flex-direction: column; gap: 16px; }
+        .loading-overlay.show { display: flex; }
+        .loading-spinner { width: 48px; height: 48px; border: 4px solid #e2e8f0; border-top-color: #6366f1; border-radius: 50%; animation: challenge-spin 0.8s linear infinite; }
+        @keyframes challenge-spin { to { transform: rotate(360deg); } }
+        .loading-text { font-size: 1rem; color: #475569; font-weight: 600; }
     </style>
 </head>
 <body>
@@ -68,6 +73,25 @@
             <a href="user?action=logout" class="btn-auth btn-logout">🚪 退出</a>
         </div>
     </div>
+
+    <% if (dailySubjects != null && !dailySubjects.isEmpty()) { %>
+    <div style="text-align:center;margin:0 0 16px;">
+        <label for="subjectSelect" style="font-size:0.9rem;color:#64748b;">📚 出题科目：</label>
+        <select id="subjectSelect" onchange="changeSubject()" style="padding:8px 12px;border:2px solid #e2e8f0;border-radius:8px;font-size:0.95rem;background:#fff;">
+            <option value="">全部科目（随机）</option>
+            <% for (Subject s : dailySubjects) {
+                String parentLabel = "";
+                if (s.getParentId() > 0 && dailyParentNames != null) {
+                    String pn = dailyParentNames.get(s.getParentId());
+                    if (pn != null) parentLabel = pn + " / ";
+                }
+                boolean sel = (dailySubjectId != null && dailySubjectId == s.getId());
+            %>
+            <option value="<%= s.getId() %>" <%= sel ? "selected" : "" %>><%= parentLabel + s.getName() %></option>
+            <% } %>
+        </select>
+    </div>
+    <% } %>
 
     <% if (alreadyCheckedIn != null && alreadyCheckedIn) { %>
     <div class="challenge-card done-card">
@@ -110,7 +134,7 @@
         <div style="text-align:center;color:#64748b;margin-top:16px;">🔥 连续打卡 <strong><%= streak %></strong> 天</div>
         <div class="challenge-actions" style="margin-top:16px;">
             <a href="dashboard" class="btn-challenge btn-submit" style="text-decoration:none;">📊 返回仪表盘</a>
-            <a href="daily?action=next&lastQid=<%= dailyQuestion != null ? dailyQuestion.getId() : 0 %>" class="btn-challenge btn-back">🔄 再来一题</a>
+            <a href="daily?action=next&lastQid=<%= dailyQuestion != null ? dailyQuestion.getId() : 0 %>" class="btn-challenge btn-back" onclick="showLoading()">🔄 再来一题</a>
         </div>
     </div>
 
@@ -125,10 +149,10 @@
             <input type="hidden" name="_csrf" value="<%= CsrfUtil.getToken(session) %>">
             <input type="hidden" name="action" value="checkin">
             <input type="hidden" name="questionId" value="<%= dailyQuestion.getId() %>">
-            <input type="hidden" name="correctAnswer" value="<%= dailyQuestion.getAnswer() != null ? dailyQuestion.getAnswer() : "" %>">
+            <input type="hidden" name="correctAnswer" value="<%= Question.escapeHtml(dailyQuestion.getAnswer()) %>">
             <input type="hidden" name="userAnswer" id="userAnswer">
             <div class="question-block">
-                <div class="q-title"><span style="color:#94a3b8;font-size:0.85rem;"><%= dailyQuestion.getTypeName() %> · <%= dailyQuestion.getScore() %>分</span><br><%= dailyQuestion.getTitle() %></div>
+                <div class="q-title"><span style="color:#94a3b8;font-size:0.85rem;"><%= dailyQuestion.getTypeName() %> · <%= dailyQuestion.getScore() %>分</span><br><%= dailyQuestion.getTitleHtml() %></div>
                 <% int qType = dailyQuestion.getType();
                 if (qType == 1 || qType == 4) {
                     String[] labels = {"A","B","C","D"};
@@ -164,14 +188,22 @@
     <% } %>
     <div class="footer"><p>考研智能刷题平台 v3.0</p></div>
 </div>
+<div class="loading-overlay" id="loadingOverlay">
+    <div class="loading-spinner"></div>
+    <div class="loading-text">🔄 正在出题，请稍候...</div>
+</div>
 <script>
+function showLoading() {
+    document.getElementById('loadingOverlay').classList.add('show');
+}
 function changeSubject() {
+    showLoading();
     var sel = document.getElementById('subjectSelect');
     var subjectId = sel.value;
     if (subjectId) {
-        location.href = 'daily?subjectId=' + subjectId;
+        location.href = 'daily?subjectId=' + subjectId + '&action=next';
     } else {
-        location.href = 'daily';
+        location.href = 'daily?action=next';
     }
 }
 var selectedAnswer = null;

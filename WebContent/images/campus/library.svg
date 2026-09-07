@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#bfdbfe"/>
+    </linearGradient>
+    <linearGradient id="bldg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="1" stop-color="#cbd5e1"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="300" fill="url(#sky)"/>
+
+  <!-- 云 -->
+  <g fill="#ffffff" opacity="0.85">
+    <ellipse cx="180" cy="60" rx="70" ry="22"/>
+    <ellipse cx="230" cy="48" rx="50" ry="18"/>
+    <ellipse cx="940" cy="80" rx="80" ry="24"/>
+    <ellipse cx="1000" cy="66" rx="55" ry="18"/>
+  </g>
+
+  <!-- 地面 -->
+  <rect y="232" width="1200" height="68" fill="#6a9b5c"/>
+
+  <!-- 图书馆主体 -->
+  <rect x="360" y="60" width="480" height="172" fill="url(#bldg)"/>
+  <!-- 屋顶 -->
+  <polygon points="340,60 600,8 860,60" fill="#475569"/>
+  <!-- 门廊立柱 -->
+  <g fill="#e2e8f0">
+    <rect x="390" y="120" width="20" height="112"/>
+    <rect x="470" y="120" width="20" height="112"/>
+    <rect x="550" y="120" width="20" height="112"/>
+    <rect x="630" y="120" width="20" height="112"/>
+    <rect x="710" y="120" width="20" height="112"/>
+    <rect x="790" y="120" width="20" height="112"/>
+  </g>
+  <!-- 门楣 -->
+  <rect x="380" y="108" width="440" height="12" fill="#cbd5e1"/>
+  <!-- 上层窗户 -->
+  <g fill="#0ea5e9" opacity="0.85">
+    <rect x="396" y="80" width="46" height="26"/>
+    <rect x="476" y="80" width="46" height="26"/>
+    <rect x="556" y="80" width="46" height="26"/>
+    <rect x="636" y="80" width="46" height="26"/>
+    <rect x="716" y="80" width="46" height="26"/>
+    <rect x="796" y="80" width="46" height="26"/>
+  </g>
+  <!-- 大门 -->
+  <rect x="540" y="150" width="120" height="82" fill="#334155"/>
+  <rect x="546" y="156" width="52" height="76" fill="#64748b"/>
+  <rect x="602" y="156" width="52" height="76" fill="#64748b"/>
+
+  <!-- 树 -->
+  <g>
+    <ellipse cx="160" cy="170" rx="70" ry="80" fill="#2f6d3f"/>
+    <ellipse cx="1040" cy="170" rx="70" ry="80" fill="#2f6d3f"/>
+  </g>
+  <rect x="150" y="230" width="16" height="50" fill="#5b4328"/>
+  <rect x="1030" y="230" width="16" height="50" fill="#5b4328"/>
+</svg>

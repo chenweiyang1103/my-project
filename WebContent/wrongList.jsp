@@ -13,6 +13,13 @@
     String viewMode = (String) request.getAttribute("viewMode");
     boolean isNotebook = "notebook".equals(viewMode);
 %>
+<%!
+    /** HTML 转义（用于 <pre><code> 内展示代码） */
+    private static String escHtml(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+%>
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -23,21 +30,22 @@
     <style>
         .wrong-test-panel {
             background: linear-gradient(135deg, #fef9c3 0%, #fef3c7 100%);
-            border: 2px solid #fbbf24; border-radius: 16px;
+            border: 1px solid #fbbf24; border-radius: 16px;
             padding: 20px 24px; margin-bottom: 24px;
             display: flex; align-items: center; gap: 20px; flex-wrap: wrap;
+            box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 8px 24px -8px rgba(245,158,11,0.20);
         }
         .wrong-test-panel .panel-icon { font-size: 2.2rem; }
         .wrong-test-panel .panel-title { font-size: 1.1rem; font-weight: 700; color: #854d0e; }
         .wrong-test-panel .panel-desc { font-size: 0.85rem; color: #a16207; }
         .wrong-test-panel .count-select { display: flex; align-items: center; gap: 8px; margin-left: auto; }
         .wrong-test-panel .count-select input { width: 60px; padding: 8px 12px; border: 2px solid #eab308; border-radius: 8px; font-size: 1rem; font-weight: 700; text-align: center; background: #fffbeb; color: #854d0e; }
-        .btn-wrong-test { padding: 10px 20px; background: linear-gradient(135deg, #eab308, #ca8a04); color: #fff; border: none; border-radius: 10px; font-size: 0.95rem; font-weight: 700; cursor: pointer; transition: all 0.2s; }
-        .btn-wrong-test:hover { transform: translateY(-2px); }
+        .btn-wrong-test { padding: 10px 20px; background: linear-gradient(135deg, #eab308, #ca8a04); color: #fff; border: none; border-radius: 10px; font-size: 0.95rem; font-weight: 700; cursor: pointer; transition: all 0.2s; box-shadow: 0 4px 12px -4px rgba(202,138,4,0.5); }
+        .btn-wrong-test:hover { transform: translateY(-2px); box-shadow: 0 8px 20px -6px rgba(202,138,4,0.6); }
         .btn-wrong-test:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
-        .filter-tab { padding: 8px 20px; border-radius: 20px; border: 2px solid #e2e8f0; background: #fff; color: #64748b; cursor: pointer; font-size: 14px; font-weight: 500; transition: all 0.2s; text-decoration: none; }
-        .filter-tab:hover { border-color: #6366f1; color: #6366f1; }
-        .filter-tab.active { background: #6366f1; color: #fff; border-color: #6366f1; }
+        .filter-tab { padding: 8px 20px; border-radius: 999px; border: 1px solid #e2e8f0; background: #fff; color: #64748b; cursor: pointer; font-size: 14px; font-weight: 500; transition: all 0.2s; text-decoration: none; box-shadow: 0 1px 2px rgba(15,23,42,0.04); }
+        .filter-tab:hover { border-color: #6366f1; color: #6366f1; transform: translateY(-1px); }
+        .filter-tab.active { background: linear-gradient(135deg, #6366f1, #7c3aed); color: #fff; border-color: transparent; box-shadow: 0 4px 12px -4px rgba(99,102,241,0.5); }
     </style>
 </head>
 <body>
@@ -70,9 +78,9 @@
                 String icon = cat.contains("单") ? "📝" : cat.contains("判断") ? "✅" : cat.contains("填空") ? "✏️" : cat.contains("多选") ? "☑️" : "📄";
             %>
             <a href="wrong?category=<%= java.net.URLEncoder.encode(cat, "UTF-8") %>" style="text-decoration:none;color:inherit;">
-                <div style="background:#fff;border:2px solid #e2e8f0;border-radius:12px;padding:20px;text-align:center;transition:all 0.2s;"
-                     onmouseover="this.style.borderColor='#6366f1';this.style.transform='translateY(-2px)'"
-                     onmouseout="this.style.borderColor='#e2e8f0';this.style.transform=''">
+                <div style="background:#fff;border:1px solid #edf1f7;border-radius:16px;padding:20px;text-align:center;transition:all 0.2s cubic-bezier(0.4,0,0.2,1);box-shadow:0 1px 2px rgba(15,23,42,0.04),0 8px 24px -8px rgba(15,23,42,0.10);"
+                     onmouseover="this.style.borderColor='#c7d2fe';this.style.transform='translateY(-3px)';this.style.boxShadow='0 4px 10px rgba(15,23,42,0.06),0 20px 44px -12px rgba(15,23,42,0.16)'"
+                     onmouseout="this.style.borderColor='#edf1f7';this.style.transform='';this.style.boxShadow='0 1px 2px rgba(15,23,42,0.04),0 8px 24px -8px rgba(15,23,42,0.10)'">
                     <div style="font-size:2rem;"><%= icon %></div>
                     <div style="font-weight:700;font-size:0.95rem;color:#1e293b;"><%= cat %></div>
                     <div style="color:#94a3b8;font-size:0.85rem;"><%= cnt %> 道</div>
@@ -81,9 +89,9 @@
             <% } %>
             <% { %>
             <a href="wrong?nocat=1" style="text-decoration:none;color:inherit;">
-                <div style="background:#f8fafc;border:2px dashed #e2e8f0;border-radius:12px;padding:20px;text-align:center;transition:all 0.2s;"
-                     onmouseover="this.style.borderColor='#6366f1';this.style.transform='translateY(-2px)'"
-                     onmouseout="this.style.borderColor='#e2e8f0';this.style.transform=''">
+                <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:16px;padding:20px;text-align:center;transition:all 0.2s cubic-bezier(0.4,0,0.2,1);box-shadow:0 1px 2px rgba(15,23,42,0.04);"
+                     onmouseover="this.style.borderColor='#818cf8';this.style.transform='translateY(-3px)';this.style.boxShadow='0 4px 10px rgba(15,23,42,0.06)'"
+                     onmouseout="this.style.borderColor='#cbd5e1';this.style.transform='';this.style.boxShadow='0 1px 2px rgba(15,23,42,0.04)'">
                     <div style="font-size:2rem;">📦</div>
                     <div style="font-weight:700;font-size:0.95rem;color:#64748b;">未分类</div>
                     <div style="color:#94a3b8;font-size:0.85rem;"><%= uncategorized != null ? uncategorized : 0 %> 道</div>
@@ -156,9 +164,25 @@
             </div>
             <div class="question-title"><%= q.getTitleHtml() %></div>
             <div class="options result-options"><%= q.getOptionsReviewHtml() %></div>
-            <div class="answer-compare">
-                <span class="your-answer">你的答案：<strong><%= wq.getUserAnswer() != null && !wq.getUserAnswer().isEmpty() ? Question.normalizeAnswer(wq.getUserAnswer(), q.getType()) : "未作答" %></strong></span>
-                <span class="correct-label">正确答案：<strong><%= Question.normalizeAnswer(q.getAnswer(), q.getType()) %></strong></span>
+            <%
+                String ua = wq.getUserAnswer();
+                boolean noUa = ua == null || ua.trim().isEmpty() || "未作答".equals(ua.trim());
+                String wlCorrect = Question.normalizeAnswer(q.getAnswer(), q.getType());
+                String wlRefCode = q.getReferenceCode();
+            %>
+            <div class="answer-compare" style="display:block;">
+                <% if (q.getType() == 6 && !noUa) { %>
+                <div class="your-answer">你的答案：</div>
+                <pre style="white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:12px 14px;border-radius:8px;overflow:auto;max-height:320px;font-size:0.85rem;line-height:1.5;margin:6px 0 10px;"><code><%= escHtml(ua) %></code></pre>
+                <% } else { %>
+                <span class="your-answer">你的答案：<strong><%= noUa ? "未作答" : Question.normalizeAnswer(ua, q.getType()) %></strong></span>
+                <% } %>
+                <% if (q.getType() == 6 && (wlCorrect == null || wlCorrect.isEmpty()) && wlRefCode != null && !wlRefCode.isEmpty()) { %>
+                <div class="correct-label">参考代码：</div>
+                <pre style="white-space:pre-wrap;word-break:break-word;background:#f1f5f9;color:#0f172a;padding:12px 14px;border-radius:8px;overflow:auto;max-height:320px;font-size:0.85rem;line-height:1.5;margin:6px 0 10px;"><code><%= escHtml(wlRefCode) %></code></pre>
+                <% } else { %>
+                <span class="correct-label">正确答案：<strong><%= wlCorrect == null || wlCorrect.isEmpty() ? "见解析" : wlCorrect %></strong></span>
+                <% } %>
             </div>
             <% if (q.hasExplanation()) { %>
             <div class="explanation-box">

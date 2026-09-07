@@ -1,6 +1,9 @@
 package com.exam.filter;
 
+import com.exam.dao.UserDAO;
+import com.exam.model.User;
 import com.exam.util.CsrfUtil;
+import com.exam.util.RememberMeUtil;
 
 import javax.servlet.Filter;
 import javax.servlet.FilterChain;
@@ -27,6 +30,8 @@ import java.io.IOException;
 @WebFilter("/*")
 public class AuthFilter implements Filter {
 
+    private final UserDAO userDAO = new UserDAO();
+
     /**
      * 判断路径是否为公开路径（无需登录即可访问）
      */
@@ -41,6 +46,10 @@ public class AuthFilter implements Filter {
         }
         // 用户登录/注册/登出处理（由 UserServlet 统一管理，不再直接暴露 JSP）
         if (path.startsWith("/user")) {
+            return true;
+        }
+        // 心跳端点：答题页保活会话，公开访问但过滤器仍会尝试"记住我"自动登录
+        if ("/heartbeat".equals(path)) {
             return true;
         }
         // 仪表盘和目标是受保护页面，不放行（需要登录）
@@ -93,6 +102,9 @@ public class AuthFilter implements Filter {
         if ("/dailyChallenge.jsp".equals(path)) return "dashboard";
         if ("/stats.jsp".equals(path)) return "ai-stats";
         if ("/loading.jsp".equals(path)) return null; // 允许直接访问（过渡加载页）
+        if ("/studyPlan.jsp".equals(path)) return "study-plan";
+        if ("/calendar.jsp".equals(path)) return "calendar";
+        if ("/programmingExam.jsp".equals(path)) return "program";
 
         // 未知 JSP → 跳回首页
         return "";
@@ -121,15 +133,36 @@ public class AuthFilter implements Filter {
             path = path.substring(contextPath.length());
         }
 
-        // 公开路径直接放行
+        // 公开路径也要尝试"记住我"自动登录（服务重启后 Session 丢失，用户访问首页时应恢复登录态）
         if (isPublicPath(path)) {
+            HttpSession pubSession = req.getSession(false);
+            User pubUser = (pubSession != null) ? (User) pubSession.getAttribute("user") : null;
+            if (pubUser == null) {
+                User autoUser = autoLoginFromRememberMe(req);
+                if (autoUser != null) {
+                    pubSession = req.getSession(true);
+                    pubSession.setAttribute("user", autoUser);
+                }
+            }
             chain.doFilter(request, response);
             return;
         }
 
         // 受保护路径：检查登录状态
         HttpSession session = req.getSession(false);
-        if (session != null && session.getAttribute("user") != null) {
+        User user = (session != null) ? (User) session.getAttribute("user") : null;
+
+        // 未登录但带有"记住我"令牌 → 自动登录（服务重启后 Session 丢失时据此恢复）
+        if (user == null) {
+            User autoUser = autoLoginFromRememberMe(req);
+            if (autoUser != null) {
+                session = req.getSession(true);
+                session.setAttribute("user", autoUser);
+                user = autoUser;
+            }
+        }
+
+        if (user != null) {
             // 禁止直接访问 JSP（必须通过 Servlet 接口）
             String jspRedirect = blockDirectJsp(path);
             if (jspRedirect != null) {
@@ -189,6 +222,35 @@ public class AuthFilter implements Filter {
             }
         }
         return false;
+    }
+
+    /**
+     * 尝试通过"记住我"令牌自动登录。
+     * 令牌校验失败（伪造/过期/密码已改）时静默返回 null，走正常登录流程。
+     */
+    private User autoLoginFromRememberMe(HttpServletRequest req) {
+        Cookie[] cookies = req.getCookies();
+        if (cookies == null) return null;
+
+        String token = null;
+        for (Cookie cookie : cookies) {
+            if (RememberMeUtil.COOKIE_NAME.equals(cookie.getName())) {
+                token = cookie.getValue();
+                break;
+            }
+        }
+        if (token == null) return null;
+
+        String username = RememberMeUtil.extractUsername(token);
+        if (username == null) return null;
+
+        User user = userDAO.findByUsername(username);
+        if (user == null) return null;
+
+        if (!RememberMeUtil.isValid(token, user.getUsername(), user.getPassword())) {
+            return null;
+        }
+        return user;
     }
 
     @Override

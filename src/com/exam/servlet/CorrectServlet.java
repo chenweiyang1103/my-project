@@ -9,6 +9,7 @@ import com.exam.model.Score;
 import com.exam.model.User;
 import com.exam.model.WrongQuestion;
 import com.exam.service.AIService;
+import com.exam.service.JudgeService;
 import com.exam.util.ExamCache;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -235,6 +236,64 @@ public class CorrectServlet extends HttpServlet {
                         }
                     }
                 }
+            } else if (q.getType() == 6) {
+                // ===== 编程题：本地编译运行判题 + 提交后 AI 严格复查 =====
+                q.setUserAnswer(userAnswer);
+                // 考生可能在答题页切换了语言：优先用提交的语言判题，否则用题目默认语言
+                String judgeLang = req.getParameter("lang_" + q.getId());
+                if (judgeLang == null || judgeLang.trim().isEmpty()) judgeLang = q.getLanguage();
+                // 未修改的预填模板（整段 starterCode 或函数题提示）视为未作答，避免模板代码进入错题本
+                if (q.isPristineSubmission(userAnswer, judgeLang)) {
+                    userAnswer = "";
+                    q.setUserAnswer("");
+                }
+                // 函数题：学生只写了函数体，判题前把 import/签名/main 驱动补全成完整程序
+                String codeToJudge = q.isFunctionQuestion()
+                        ? Question.wrapFunctionBody(q.getStarterCode(), userAnswer)
+                        : userAnswer;
+                try {
+                    JudgeService.JudgeResult jr = new JudgeService().judge(
+                            judgeLang, codeToJudge, q.getTestCases(),
+                            q.getTimeLimitMs(), q.getMemoryLimitMb(), q.getScore());
+                    int awarded = jr.score;
+                    String judgeSummary = jr.summary;
+
+                    // 提交后 AI 严格复查：故意找茬（边界值/溢出/除零/空输入等），只减分不增分。
+                    // 仅在代码可编译运行（非 CE/TLE/RE）时复查，避免对语法错误/超时重复扣分。
+                    if (aiAvailable && jr.compiled
+                            && !"CE".equals(jr.status) && !"TLE".equals(jr.status) && !"RE".equals(jr.status)) {
+                        try {
+                            String aiJson = aiService.judgeProgramming(q, codeToJudge, judgeLang);
+                            JSONObject aj = new JSONObject(aiJson);
+                            boolean aiCorrect = aj.optBoolean("correct", true);
+                            int aiScore = aj.optInt("score", -1);
+                            if (aiScore < 0) aiScore = aiCorrect ? q.getScore() : 0;
+                            aiScore = Math.max(0, Math.min(aiScore, q.getScore()));
+                            String aiComment = aj.optString("judgment", "");
+                            if (!aiComment.isEmpty()) {
+                                judgeSummary += "\n\n⚖️ 严格复查：" + aiComment;
+                            }
+                            // 只减分不增分：AI 判定有隐藏缺陷时收紧最终得分
+                            if (!aiCorrect || aiScore < awarded) {
+                                awarded = Math.min(awarded, aiScore);
+                            }
+                        } catch (Exception e) {
+                            // AI 复查失败，保持本地判题结果
+                        }
+                    }
+
+                    q.setAiJudgment(judgeSummary);
+                    q.setAwardedScore(awarded);
+                    earnedScore += awarded;
+                    if (awarded >= q.getScore()) {
+                        correct = true;
+                    } else {
+                        wrongQuestions.add(q);
+                    }
+                } catch (Exception e) {
+                    q.setAiJudgment("判题异常：" + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+                    wrongQuestions.add(q);
+                }
             } else {
                 String normalizedUser = Question.normalizeAnswer(userAnswer, q.getType());
                 String normalizedCorrect = Question.normalizeAnswer(q.getAnswer(), q.getType());
@@ -263,8 +322,8 @@ public class CorrectServlet extends HttpServlet {
             item.put("optionC", q.getOptionC() != null ? q.getOptionC() : "");
             item.put("optionD", q.getOptionD() != null ? q.getOptionD() : "");
             item.put("answer", q.getAnswer());
-            // 单选/判断：规范化答案再存储（数字→字母，全角→半角）；填空保留原文
-            if (q.getType() == 3) {
+            // 单选/判断：规范化答案再存储（数字→字母，全角→半角）；填空/编程保留原文
+            if (q.getType() == 3 || q.getType() == 6) {
                 item.put("userAnswer", userAnswer != null ? userAnswer : "");
             } else {
                 item.put("userAnswer", Question.normalizeAnswer(userAnswer, q.getType()));
@@ -279,6 +338,12 @@ public class CorrectServlet extends HttpServlet {
                 item.put("aiJudgment", q.getAiJudgment() != null ? q.getAiJudgment() : "");
                 item.put("awardedScore", q.getAwardedScore());
                 item.put("referenceAnswer", q.getReferenceAnswer() != null ? q.getReferenceAnswer() : "");
+            } else if (q.getType() == 6) {
+                item.put("aiJudgment", q.getAiJudgment() != null ? q.getAiJudgment() : "");
+                item.put("awardedScore", q.getAwardedScore());
+                String submittedLang = req.getParameter("lang_" + q.getId());
+                item.put("language", (submittedLang != null && !submittedLang.trim().isEmpty()) ? submittedLang.trim() : (q.getLanguage() != null ? q.getLanguage() : ""));
+                item.put("referenceCode", q.getReferenceCode() != null ? q.getReferenceCode() : "");
             }
             detailArr.put(item);
         }
@@ -314,18 +379,17 @@ public class CorrectServlet extends HttpServlet {
 
             for (Question wq : wrongQuestions) {
                 try {
-                    if (!wrongQuestionDAO.existsByUserAndQuestion(userId, wq.getId())) {
-                        WrongQuestion w = new WrongQuestion();
-                        w.setUserId(userId);
-                        w.setQuestionId(wq.getId());
-                        w.setUserAnswer(wq.getUserAnswerDisplay());
-                        if (derivedCategory != null) {
-                            w.setCategory(derivedCategory);
-                        } else if (wq.getCategory() != null && !wq.getCategory().isEmpty()) {
-                            w.setCategory(wq.getCategory());
-                        }
-                        wrongQuestionDAO.save(w);
+                    // save() 内部先查后写：已存在则更新（刷新本次的作答与时间），不存在则插入
+                    WrongQuestion w = new WrongQuestion();
+                    w.setUserId(userId);
+                    w.setQuestionId(wq.getId());
+                    w.setUserAnswer(wq.getUserAnswerDisplay());
+                    if (derivedCategory != null) {
+                        w.setCategory(derivedCategory);
+                    } else if (wq.getCategory() != null && !wq.getCategory().isEmpty()) {
+                        w.setCategory(wq.getCategory());
                     }
+                    wrongQuestionDAO.save(w);
                 } catch (Exception e) {
                     System.err.println("[CorrectServlet] 错题入库失败: " + e.getMessage());
                 }
@@ -369,6 +433,19 @@ public class CorrectServlet extends HttpServlet {
                 int correct = typeCorrect.getOrDefault(cat, 0);
                 progressDAO.accumulate(currentUser.getId(), cat, done, correct);
             }
+
+            // ===== 更新今日任务完成数（按科目名匹配，best-effort，绝不破坏批改） =====
+            try {
+                com.exam.model.LearningGoal ag = new com.exam.dao.GoalDAO().findActive(currentUser.getId());
+                if (ag != null && subjectName != null && !subjectName.isEmpty()) {
+                    int doneForSubject = typeDone.getOrDefault(subjectName, 0);
+                    if (doneForSubject <= 0 && !typeDone.isEmpty()) {
+                        doneForSubject = typeDone.values().iterator().next();
+                    }
+                    new com.exam.dao.DailyTaskDAO().incrementDone(
+                            ag.getId(), java.time.LocalDate.now().toString(), subjectName, doneForSubject);
+                }
+            } catch (Exception e) { /* ignore */ }
         }
 
         // 传递结果到 JSP
@@ -398,6 +475,12 @@ public class CorrectServlet extends HttpServlet {
         }
         session.removeAttribute("examKey");
 
+        // 清除 examKey cookie（交卷完成，不再需要会话超时后的试卷恢复）
+        javax.servlet.http.Cookie clearCookie = new javax.servlet.http.Cookie("examKey", "");
+        clearCookie.setMaxAge(0);
+        clearCookie.setPath(req.getContextPath().isEmpty() ? "/" : req.getContextPath());
+        resp.addCookie(clearCookie);
+
         req.getRequestDispatcher("/result.jsp").forward(req, resp);
     }
 
@@ -411,6 +494,7 @@ public class CorrectServlet extends HttpServlet {
             case 3: return "填空题";
             case 4: return "多选题";
             case 5: return "解答题";
+            case 6: return "编程题";
             default: return "其他";
         }
     }

@@ -2,9 +2,11 @@ package com.exam.servlet;
 
 import com.exam.dao.UserDAO;
 import com.exam.model.User;
+import com.exam.util.RememberMeUtil;
 
 import javax.servlet.ServletException;
 import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -53,11 +55,16 @@ public class UserServlet extends HttpServlet {
         String action = req.getParameter("action");
 
         if ("logout".equals(action)) {
-            // 登出：清空 session 并返回首页
+            // 登出：清空 session、清除"记住我"令牌，并返回首页
             HttpSession session = req.getSession(false);
             if (session != null) {
                 session.invalidate();
             }
+            Cookie rememberCookie = new Cookie(RememberMeUtil.COOKIE_NAME, "");
+            rememberCookie.setMaxAge(0);
+            rememberCookie.setPath(cookiePath(req));
+            rememberCookie.setHttpOnly(true);
+            resp.addCookie(rememberCookie);
             resp.sendRedirect(req.getContextPath() + "/");
         } else if ("login".equals(action)) {
             // 展示登录页
@@ -132,6 +139,17 @@ public class UserServlet extends HttpServlet {
             // 保存用户信息到 Session
             HttpSession session = req.getSession();
             session.setAttribute("user", user);
+
+            // "记住我"：勾选后写入长期 Cookie，服务重启后仍可自动登录
+            if ("on".equals(req.getParameter("remember"))) {
+                long expiry = System.currentTimeMillis() + RememberMeUtil.MAX_AGE_SECONDS * 1000;
+                String token = RememberMeUtil.generate(user.getUsername(), user.getPassword(), expiry);
+                Cookie cookie = new Cookie(RememberMeUtil.COOKIE_NAME, token);
+                cookie.setMaxAge((int) RememberMeUtil.MAX_AGE_SECONDS);
+                cookie.setPath(cookiePath(req));
+                cookie.setHttpOnly(true);
+                resp.addCookie(cookie);
+            }
 
             // 如果带有 redirect 参数，登录后跳回原始请求页面
             String redirect = req.getParameter("redirect");
@@ -245,5 +263,11 @@ public class UserServlet extends HttpServlet {
 
     private String trim(String s) {
         return s == null ? "" : s.trim();
+    }
+
+    /** Cookie 生效路径：应用上下文路径，根部署时为 "/" */
+    private String cookiePath(HttpServletRequest req) {
+        String ctx = req.getContextPath();
+        return (ctx == null || ctx.isEmpty()) ? "/" : ctx;
     }
 }

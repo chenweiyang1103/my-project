@@ -21,16 +21,17 @@
     <style>
         .goal-card {
             background: #fff;
-            border-radius: 12px;
+            border-radius: 16px;
             padding: 20px 24px;
             margin-bottom: 16px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+            border: 1px solid #edf1f7;
+            box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 8px 24px -8px rgba(15,23,42,0.10);
             display: flex;
             justify-content: space-between;
             align-items: center;
-            transition: transform 0.2s;
+            transition: transform 0.2s cubic-bezier(0.4,0,0.2,1), box-shadow 0.2s cubic-bezier(0.4,0,0.2,1);
         }
-        .goal-card:hover { transform: translateY(-1px); }
+        .goal-card:hover { transform: translateY(-3px); box-shadow: 0 4px 10px rgba(15,23,42,0.06), 0 20px 44px -12px rgba(15,23,42,0.16); }
         .goal-card.active { border-left: 4px solid #6366f1; }
         .goal-card .goal-name { font-size: 1.1rem; font-weight: 700; }
         .goal-card .goal-meta { font-size: 0.85rem; color: #94a3b8; margin-top: 4px; }
@@ -46,8 +47,8 @@
             display: inline-block;
             transition: all 0.2s;
         }
-        .btn-sm-primary { background: #6366f1; color: #fff; }
-        .btn-sm-primary:hover { background: #4f46e5; }
+        .btn-sm-primary { background: linear-gradient(135deg, #6366f1, #7c3aed); color: #fff; box-shadow: 0 4px 12px -4px rgba(99,102,241,0.5); }
+        .btn-sm-primary:hover { background: linear-gradient(135deg, #4f46e5, #6d28d9); box-shadow: 0 8px 20px -6px rgba(99,102,241,0.6); }
         .btn-sm-danger { background: #fee2e2; color: #dc2626; }
         .btn-sm-danger:hover { background: #fecaca; }
         .btn-sm-ghost { background: #f1f5f9; color: #64748b; }
@@ -65,10 +66,11 @@
 
         .create-panel {
             background: #fff;
-            border-radius: 12px;
+            border-radius: 16px;
             padding: 24px;
             margin-bottom: 24px;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+            border: 1px solid #edf1f7;
+            box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 8px 24px -8px rgba(15,23,42,0.10);
         }
         .create-panel h3 { margin-bottom: 16px; }
         .form-row { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
@@ -84,20 +86,28 @@
 
         .subject-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; margin-top: 24px; }
         .subject-card {
-            background: #f8fafc;
-            border-radius: 10px;
+            background: #fff;
+            border: 1px solid #edf1f7;
+            border-radius: 14px;
             padding: 16px;
+            box-shadow: 0 1px 2px rgba(15,23,42,0.04), 0 8px 24px -8px rgba(15,23,42,0.10);
+            transition: transform 0.2s cubic-bezier(0.4,0,0.2,1), box-shadow 0.2s cubic-bezier(0.4,0,0.2,1);
         }
+        .subject-card:hover { transform: translateY(-3px); box-shadow: 0 4px 10px rgba(15,23,42,0.06), 0 20px 44px -12px rgba(15,23,42,0.16); }
         .subject-card .sub-header { font-weight: 700; margin-bottom: 8px; font-size: 0.95rem; }
         .kp-tag {
             display: inline-block;
-            background: #e2e8f0;
-            padding: 2px 8px;
-            border-radius: 6px;
-            font-size: 0.78rem;
+            background: #f1f5f9;
+            border: 1px solid #eef2f7;
+            padding: 3px 11px;
+            border-radius: 999px;
+            font-size: 0.75rem;
             margin: 2px 4px 2px 0;
             color: #475569;
+            text-decoration: none;
+            transition: all 0.15s;
         }
+        .kp-tag:hover { background: #eef2ff; color: #4f46e5; border-color: #c7d2fe; }
     </style>
 </head>
 <body>
@@ -153,6 +163,10 @@
             <div class="form-row">
                 <input type="text" name="school" placeholder="报考院校（可选），如：清华大学、复旦大学…" style="flex:2;">
                 <span style="font-size:0.75rem;color:#94a3b8;line-height:2.5;">🎓 填了院校，AI 结合院校分析考试科目</span>
+            </div>
+            <div class="form-row">
+                <input type="number" name="dailyMinutes" min="0" max="600" placeholder="每天可投入分钟数（可选），如：180" style="flex:2;">
+                <span style="font-size:0.75rem;color:#94a3b8;line-height:2.5;">⏱ 用于生成每日刷题计划</span>
             </div>
             <div class="form-row">
                 <input type="text" name="description" placeholder="简短描述（可选），如：计算机408 + 数学一" style="flex:3;">
@@ -294,6 +308,32 @@
     </div>
 </div>
 
+<!-- 设置弹窗 -->
+<div class="settings-overlay" id="settingsOverlay" onclick="closeSettings()">
+    <div class="settings-modal" onclick="event.stopPropagation()">
+        <div class="settings-head">
+            <span style="font-size:1.1rem;font-weight:700;color:#1e293b;">⚙️ 高级设置</span>
+            <button class="settings-close" onclick="closeSettings()">✕</button>
+        </div>
+        <div class="settings-body">
+            <div class="settings-row">
+                <span class="settings-label">主题</span>
+                <div class="settings-options">
+                    <button class="adv-btn active" data-theme="light" onclick="setPref('theme','light')" id="tLight">☀️ 浅色</button>
+                    <button class="adv-btn" data-theme="dark" onclick="setPref('theme','dark')" id="tDark">🌙 深色</button>
+                </div>
+            </div>
+            <div class="settings-row">
+                <span class="settings-label">字号</span>
+                <div class="settings-options">
+                    <button class="adv-btn active" data-font="m" onclick="setPref('font','m')" id="fM">中</button>
+                    <button class="adv-btn" data-font="l" onclick="setPref('font','l')" id="fL">大</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
 function toggleCreate() {
     var panel = document.getElementById('createPanel');
@@ -332,6 +372,12 @@ function applyPrefs() {
     var theme = localStorage.getItem('theme') || 'light';
     var font = localStorage.getItem('font') || 'm';
     document.documentElement.className = 'theme-' + theme + ' font-' + font;
+
+    // 更新设置按钮状态
+    document.getElementById('tLight').classList.toggle('active', theme === 'light');
+    document.getElementById('tDark').classList.toggle('active', theme === 'dark');
+    document.getElementById('fM').classList.toggle('active', font === 'm');
+    document.getElementById('fL').classList.toggle('active', font === 'l');
 }
 applyPrefs();
 </script>

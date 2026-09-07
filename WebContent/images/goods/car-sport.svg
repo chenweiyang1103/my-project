@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 130" width="360" height="130" role="img" aria-label="跑车">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f87171"/>
+      <stop offset="1" stop-color="#b91c1c"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fecaca"/>
+      <stop offset="1" stop-color="#fca5a5"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="180" cy="118" rx="150" ry="10" fill="#0f172a" opacity="0.14"/>
+  <!-- 后轮 -->
+  <circle cx="104" cy="100" r="22" fill="#0f172a"/>
+  <circle cx="104" cy="100" r="11" fill="#64748b"/>
+  <circle cx="104" cy="100" r="5" fill="#cbd5e1"/>
+  <!-- 前轮 -->
+  <circle cx="264" cy="100" r="22" fill="#0f172a"/>
+  <circle cx="264" cy="100" r="11" fill="#64748b"/>
+  <circle cx="264" cy="100" r="5" fill="#cbd5e1"/>
+  <!-- 跑车车身：低趴、流线 -->
+  <path d="M52 100 L64 68 L96 48 L146 34 L196 30 L250 40 L296 66 L310 100 Z" fill="url(#body)"/>
+  <!-- 侧窗 -->
+  <path d="M152 38 L190 34 L238 40 L262 54 L262 68 L150 68 Z" fill="url(#glass)"/>
+  <!-- 车身高光 -->
+  <path d="M52 100 L310 100 L296 66 L250 40 L96 48 L64 68 Z" fill="none" stroke="#ffffff" stroke-opacity="0.4" stroke-width="3"/>
+  <!-- 前大灯 -->
+  <circle cx="302" cy="76" r="6" fill="#fef9c3"/>
+  <!-- 尾灯 -->
+  <rect x="54" y="70" width="11" height="7" rx="2" fill="#f87171"/>
+</svg>

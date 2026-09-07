@@ -260,6 +260,15 @@ public class GoalDAO {
             ps.setInt(1, goalId);
             ps.executeUpdate();
             ps.close();
+            // 删每日任务与学习计划
+            ps = conn.prepareStatement("DELETE FROM daily_task WHERE goal_id = ?");
+            ps.setInt(1, goalId);
+            ps.executeUpdate();
+            ps.close();
+            ps = conn.prepareStatement("DELETE FROM study_plan WHERE goal_id = ?");
+            ps.setInt(1, goalId);
+            ps.executeUpdate();
+            ps.close();
             // 删目标
             ps = conn.prepareStatement("DELETE FROM learning_goal WHERE id = ? AND user_id = ?");
             ps.setInt(1, goalId);

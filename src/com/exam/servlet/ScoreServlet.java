@@ -66,6 +66,8 @@ public class ScoreServlet extends HttpServlet {
                     q.setExplanation(item.optString("explanation", ""));
                     q.setAiJudgment(item.optString("aiJudgment", ""));
                     q.setAwardedScore(item.optInt("awardedScore", 0));
+                    q.setLanguage(item.optString("language", ""));
+                    q.setReferenceCode(item.optString("referenceCode", ""));
                     boolean isCorrect = item.optBoolean("correct", false);
                     q.setCorrect(isCorrect);
                     if (isCorrect) correctCount++;

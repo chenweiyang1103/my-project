@@ -162,6 +162,7 @@ public class GoalServlet extends HttpServlet {
             String targetDate = trim(req.getParameter("targetDate"));
             String major = trim(req.getParameter("major"));
             String school = trim(req.getParameter("school"));
+            int dailyMinutes = parseInt(req.getParameter("dailyMinutes"), 0);
 
             if (name.isEmpty()) {
                 req.setAttribute("error", "目标名称不能为空");
@@ -199,8 +200,20 @@ public class GoalServlet extends HttpServlet {
                 }
 
                 if (goalId > 0) {
+                    // 生成学习计划（AI 阶段规划 → 每日任务），失败不影响目标创建
+                    try {
+                        goal.setId(goalId);
+                        List<Subject> subs = subjectDAO.findByGoalId(goalId);
+                        List<String> weak = new ArrayList<>();
+                        for (UserProgress p : new com.exam.dao.UserProgressDAO().getWeakCategories(userId)) {
+                            weak.add(p.getCategory());
+                        }
+                        new com.exam.service.PlanService().generateAndSave(goal, major, school, dailyMinutes, subs, weak);
+                    } catch (Exception planEx) {
+                        System.err.println("[GoalServlet] 学习计划生成失败: " + planEx.getMessage());
+                    }
                     goalDAO.activate(goalId, userId);
-                    resp.sendRedirect(req.getContextPath() + "/goals");
+                    resp.sendRedirect(req.getContextPath() + "/study-plan");
                 } else {
                     req.setAttribute("error", "创建失败，请重试");
                     doGet(req, resp);
